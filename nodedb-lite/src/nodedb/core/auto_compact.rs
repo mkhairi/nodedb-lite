@@ -107,19 +107,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     None => break,
                 };
 
+                // A pass holds the writer for its whole duration, and that
+                // duration grows with the store. It is logged at INFO with how
+                // long it took, so a write that stalled during a pass can be
+                // told from one that stalled for another reason.
+                let started_ms = crate::runtime::now_millis();
                 match db.auto_compact_pass().await {
                     Ok(Some(outcome)) => {
-                        tracing::debug!(
+                        tracing::info!(
+                            elapsed_ms = crate::runtime::now_millis().saturating_sub(started_ms),
                             reclaimed_pages = outcome.reclaimed_pages,
                             segments_repacked = outcome.segments_repacked,
                             file_bytes_freed = outcome.file_bytes_freed,
                             vector_nodes_removed = outcome.vector_nodes_removed,
-                            "auto-compact ran"
+                            "auto-compact complete"
                         );
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::warn!(error = %e, "auto-compact failed");
+                        tracing::warn!(
+                            elapsed_ms = crate::runtime::now_millis().saturating_sub(started_ms),
+                            error = %e,
+                            "auto-compact failed"
+                        );
                     }
                 }
 
