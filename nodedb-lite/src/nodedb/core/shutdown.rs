@@ -20,8 +20,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// Each task is signalled first and leaves its loop at a point it chose.
     /// One that ignores the signal past
-    /// [`TASK_STOP_TIMEOUT`](crate::tasks::TASK_STOP_TIMEOUT) is aborted.
-    /// Admitted search DDL completes before this returns.
+    /// [`TASK_STOP_TIMEOUT`](crate::tasks::TASK_STOP_TIMEOUT) is aborted, so
+    /// this returns within roughly that bound — unless a flush or compaction
+    /// is in progress, in which case it waits for that pass to finish instead
+    /// of aborting it, bounded only by the pass itself. Admitted search DDL
+    /// completes before this returns.
     ///
     /// Dropping this handle signals closure without waiting. Owned commits finish on the live runtime.
     /// Use this method before reopening storage or stopping the runtime.
