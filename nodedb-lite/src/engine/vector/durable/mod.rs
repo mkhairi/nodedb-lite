@@ -14,7 +14,7 @@ pub(crate) use config::{
 };
 pub(crate) use rows::rebuild_index;
 pub(crate) use rows::{
-    delete_collection_ops, list_collections, load_collection, put_op, remove_op,
+    delete_collection_ops, list_collections, list_doc_ids, load_collection, put_op, remove_op,
 };
 
 #[cfg(test)]
