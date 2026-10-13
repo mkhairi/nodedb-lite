@@ -8,4 +8,5 @@ mod types;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use storage::declaration_tombstone_op;
 pub(crate) use storage::{load_declarations, persist_declaration, persist_declaration_tombstone};
+use types::SearchDeclarationRecordV1;
 pub(crate) use types::{DECLARATION_FORMAT, SearchDeclaration, SearchDeclarationRecord};

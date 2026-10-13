@@ -50,13 +50,18 @@ impl FtsCollectionManager {
 
         let mut indexed: HashSet<FtsIndexKey> = HashSet::new();
         let mut pairs = Vec::with_capacity(texts.len());
+        let per_field = self
+            .declaration_for(collection)
+            .is_none_or(|declaration| declaration.per_field);
         for (field, value) in texts {
             if field.is_empty() {
                 continue;
             }
-            let key = index_key(collection, field);
-            self.index_text(collection, &key, doc_id, value, stamp)?;
-            indexed.insert(key);
+            if per_field {
+                let key = index_key(collection, field);
+                self.index_text(collection, &key, doc_id, value, stamp)?;
+                indexed.insert(key);
+            }
             pairs.push((field.to_owned(), value.to_owned()));
         }
 
