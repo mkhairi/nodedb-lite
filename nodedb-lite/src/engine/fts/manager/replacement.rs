@@ -187,8 +187,13 @@ impl CollectionReplacement {
         let whole = super::fields::joined_text(&texts);
         self.index_text("", surrogate, &whole, ordinal)?;
         let mut written: HashSet<FtsIndexKey> = HashSet::from([index_key(&self.collection, "")]);
+        let per_field = self
+            .record
+            .declaration
+            .as_ref()
+            .is_none_or(|declaration| declaration.per_field);
         for (field, text) in texts {
-            if !field.is_empty() {
+            if per_field && !field.is_empty() {
                 self.index_text(field, surrogate, text, ordinal)?;
                 written.insert(index_key(&self.collection, field));
             }
@@ -457,6 +462,7 @@ mod tests {
                 fields: vec!["z".into(), "a".into()],
                 analyzer: "standard".into(),
                 fuzzy: false,
+                per_field: true,
             }),
             None,
         ] {
