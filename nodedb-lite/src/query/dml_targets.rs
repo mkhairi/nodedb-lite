@@ -58,9 +58,11 @@ pub(crate) async fn document_targets<S: StorageEngine>(
         .into_iter()
         .map(|(id, value)| {
             let mut doc = loro_value_to_document(&id, &value)?;
+            // SELECT exposes the key as the identity column, over any field
+            // of that name the document stores. The WHERE must see the same
+            // value, or a stored value matches a row SELECT never shows with it.
             doc.fields
-                .entry(identity_column.clone())
-                .or_insert_with(|| Value::String(id.clone()));
+                .insert(identity_column.clone(), Value::String(id.clone()));
             Ok((id, doc.fields))
         })
         .collect::<Result<_, LiteError>>()?;
