@@ -18,7 +18,7 @@ use super::scans::{
 };
 use crate::error::LiteError;
 use crate::storage::engine::{
-    CompactionOutcome, KvPair, PrefixScan, StorageEngine, StorageGarbage, WriteOp,
+    CacheStats, CompactionOutcome, KvPair, PrefixScan, StorageEngine, StorageGarbage, WriteOp,
 };
 use crate::storage::pagedb_storage::types::PagedbStorage;
 use crate::storage::pinned_read::PinnedRead;
@@ -246,6 +246,16 @@ where
 
     fn access(&self) -> crate::storage::access::StoreAccess {
         self.store_access()
+    }
+
+    async fn cache_stats(&self) -> Result<CacheStats, LiteError> {
+        let stats = self.db.stats().await.map_err(LiteError::from)?;
+        Ok(CacheStats {
+            pages: stats.buffer_pool_pages,
+            hits: stats.buffer_pool_hits,
+            misses: stats.buffer_pool_misses,
+            dirty_pages: stats.dirty_pages,
+        })
     }
 
     fn as_vector_segment_ext(
