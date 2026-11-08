@@ -31,11 +31,27 @@ pub type PagedbStorageOpfs = PagedbStorage<pagedb::vfs::opfs::OpfsVfs>;
 /// point-in-time reads; skipping commit-history tracking shaves latency
 /// from every `WriteTxn::commit`. No retained history then holds a freed
 /// page, so `secure_delete` wipes it once no reader holds it.
+///
+/// Native builds raise the buffer pool from pagedb's 1,024 pages (4 MiB)
+/// to [`NATIVE_BUFFER_POOL_PAGES`]. The browser build keeps the default.
 pub(crate) fn lite_open_options(secure_delete: bool) -> OpenOptions {
-    OpenOptions::default()
+    let options = OpenOptions::default()
         .with_commit_history_retain(RetainPolicy::Disabled)
-        .with_secure_delete(secure_delete)
+        .with_secure_delete(secure_delete);
+    #[cfg(not(target_arch = "wasm32"))]
+    let options = options.with_buffer_pool_pages(NATIVE_BUFFER_POOL_PAGES);
+    options
 }
+
+/// Buffer pool size for native stores: 16,384 pages, 64 MiB at 4 KiB.
+///
+/// Measured on a 1.5 GB, 90k-object store with a read-only query mix.
+/// The read hit rate rose from 91.8% at 1,024 pages to 98.9%. Warm query
+/// p50 fell from 55 ms to 35 ms, for 63 MB more RSS. 65,536 pages gave the
+/// same latency for 250 MB more. The pool also sets the dirty-page count
+/// that triggers a spill, and write latency did not change at this size.
+#[cfg(not(target_arch = "wasm32"))]
+const NATIVE_BUFFER_POOL_PAGES: usize = 16_384;
 
 /// pagedb-backed KV storage.
 ///
