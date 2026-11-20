@@ -11,6 +11,14 @@ NodeDB Lite uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `NodeDbLite::graph_traverse_bounded(.., max_nodes)` traverses like
+  `graph_traverse` and keeps at most `max_nodes` nodes, the start included.
+  Nodes are kept in breadth-first order, so a cut keeps the nodes nearest the
+  start. Edges are returned only between kept nodes. It returns
+  `(SubGraph, bool)`: the flag is true when the cap refused a node the walk
+  reached within `depth`. A `max_nodes` above 100,000 is treated as 100,000.
+  Once the cap refuses a node, edges to undiscovered nodes are not charged to
+  the edge cache budget.
 - `NodeDbLite::compact_crdt_history_min_ops(min_ops)` compacts only the
   collections that took at least `min_ops` operations since their last
   compaction, and returns a `HistoryCompaction` report: compacted, deferred

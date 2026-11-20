@@ -34,19 +34,75 @@ impl<S: StorageEngine> NodeDbLite<S> {
         direction: Direction,
         edge_filter: Option<&EdgeFilter>,
     ) -> NodeDbResult<SubGraph> {
+        self.graph_traverse_capped(collection, start, depth, direction, edge_filter, None)
+            .await
+            .map(|(graph, _)| graph)
+    }
+
+    /// Traverse like `graph_traverse`, keeping at most `max_nodes` nodes.
+    ///
+    /// Nodes are kept in breadth-first order from `start`, which counts toward
+    /// `max_nodes`. Zero keeps `start`. Edges are returned only between kept
+    /// nodes. The flag is true when the cap refused a node the walk reached
+    /// within `depth`. A cut at `depth` alone leaves it false. At one cap, a
+    /// deeper walk returns the shallower walk's nodes as a prefix.
+    ///
+    /// A `max_nodes` above 100,000 is treated as 100,000, the visited limit.
+    ///
+    /// The edge cache budget still applies: 100,000 physical edges or 64 MiB.
+    /// Once the cap refuses a node, edges to undiscovered nodes are not charged.
+    /// The node expanded at that refusal has already charged the identities of
+    /// its whole adjacency.
+    pub async fn graph_traverse_bounded(
+        &self,
+        collection: &str,
+        start: &NodeId,
+        depth: u8,
+        direction: Direction,
+        edge_filter: Option<&EdgeFilter>,
+        max_nodes: usize,
+    ) -> NodeDbResult<(SubGraph, bool)> {
+        self.graph_traverse_capped(
+            collection,
+            start,
+            depth,
+            direction,
+            edge_filter,
+            Some(max_nodes),
+        )
+        .await
+    }
+
+    /// The traversal behind `graph_traverse_impl` and `graph_traverse_bounded`.
+    /// The flag reports whether `max_nodes` refused a node.
+    async fn graph_traverse_capped(
+        &self,
+        collection: &str,
+        start: &NodeId,
+        depth: u8,
+        direction: Direction,
+        edge_filter: Option<&EdgeFilter>,
+        max_nodes: Option<usize>,
+    ) -> NodeDbResult<(SubGraph, bool)> {
         let zero_without_edges = {
             let csr_map = self.csr.lock_or_recover();
             let Some(csr) = csr_map.get(collection) else {
-                return Ok(SubGraph {
-                    nodes: Vec::new(),
-                    edges: Vec::new(),
-                });
+                return Ok((
+                    SubGraph {
+                        nodes: Vec::new(),
+                        edges: Vec::new(),
+                    },
+                    false,
+                ));
             };
             let Some(start_id) = csr.node_id_raw(start.as_str()) else {
-                return Ok(SubGraph {
-                    nodes: Vec::new(),
-                    edges: Vec::new(),
-                });
+                return Ok((
+                    SubGraph {
+                        nodes: Vec::new(),
+                        edges: Vec::new(),
+                    },
+                    false,
+                ));
             };
             depth == 0
                 && !csr.iter_out_edges_raw(start_id).any(|(label, dst)| {
@@ -66,14 +122,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .read("__nodes", start.as_str())
                 .map(|row| loro_value_to_document(start.as_str(), &row).fields)
                 .unwrap_or_default();
-            return Ok(SubGraph {
-                nodes: vec![SubGraphNode {
-                    id: start.clone(),
-                    depth: 0,
-                    properties,
-                }],
-                edges: Vec::new(),
-            });
+            return Ok((
+                SubGraph {
+                    nodes: vec![SubGraphNode {
+                        id: start.clone(),
+                        depth: 0,
+                        properties,
+                    }],
+                    edges: Vec::new(),
+                },
+                false,
+            ));
         }
         let filtered = has_properties(edge_filter);
         let sql = if filtered {
@@ -86,10 +145,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let crdt = self.crdt.lock_or_recover();
             let csr_map = self.csr.lock_or_recover();
             let Some(csr) = csr_map.get(collection) else {
-                return Ok(SubGraph {
-                    nodes: Vec::new(),
-                    edges: Vec::new(),
-                });
+                return Ok((
+                    SubGraph {
+                        nodes: Vec::new(),
+                        edges: Vec::new(),
+                    },
+                    false,
+                ));
             };
             let result = walk(
                 csr,
@@ -102,6 +164,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     direction,
                     filter: edge_filter,
                     destination: None,
+                    max_nodes,
                 },
             )?;
             let nodes = result
@@ -138,10 +201,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }
             }
         }
-        Ok(SubGraph {
-            nodes,
-            edges: result.edges,
-        })
+        Ok((
+            SubGraph {
+                nodes,
+                edges: result.edges,
+            },
+            result.truncated,
+        ))
     }
 
     /// Find an outgoing path with every requested label and property predicate.
@@ -205,6 +271,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 direction: Direction::Out,
                 filter: edge_filter,
                 destination: Some(to.as_str()),
+                max_nodes: None,
             },
         )?;
         if !result.nodes.iter().any(|(node, _)| node == to.as_str()) {

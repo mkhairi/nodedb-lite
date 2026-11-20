@@ -30,6 +30,8 @@ pub(super) struct WalkResult {
     pub edges: Vec<SubGraphEdge>,
     pub missing_properties: HashSet<EdgeKey>,
     pub parents: HashMap<String, String>,
+    /// `max_nodes` refused at least one matching, undiscovered neighbour.
+    pub truncated: bool,
 }
 
 type RawEdgeKey = (u32, u32, u32);
@@ -47,6 +49,9 @@ pub(super) struct WalkParams<'a> {
     pub direction: Direction,
     pub filter: Option<&'a EdgeFilter>,
     pub destination: Option<&'a str>,
+    /// Keep at most this many nodes, the start included. Zero keeps the start.
+    /// `None` keeps every node within `depth`.
+    pub max_nodes: Option<usize>,
 }
 
 pub(super) fn walk(
@@ -55,11 +60,36 @@ pub(super) fn walk(
     sql: &PropertyMap,
     params: WalkParams<'_>,
 ) -> NodeDbResult<WalkResult> {
+    walk_with(
+        csr,
+        crdt,
+        sql,
+        params,
+        EdgeBudget::default(),
+        DEFAULT_MAX_VISITED,
+    )
+}
+
+/// `walk` with its edge budget and visited-node limit passed in.
+///
+/// Discovery is breadth-first, so a node cap keeps the nodes nearest the
+/// start. Once the cap refuses a node, the visited set stops growing: every
+/// later node collects only edges to nodes already kept, before the budget
+/// charges them.
+fn walk_with(
+    csr: &CsrIndex,
+    crdt: &CrdtEngine,
+    sql: &PropertyMap,
+    params: WalkParams<'_>,
+    mut budget: EdgeBudget,
+    max_visited: usize,
+) -> NodeDbResult<WalkResult> {
     let mut result = WalkResult {
         nodes: Vec::new(),
         edges: Vec::new(),
         missing_properties: HashSet::new(),
         parents: HashMap::new(),
+        truncated: false,
     };
     if !csr.contains_node(params.start) {
         return Ok(result);
@@ -71,8 +101,11 @@ pub(super) fn walk(
     let mut seen = HashSet::from([params.start.to_owned()]);
     let mut queue = VecDeque::from([(params.start.to_owned(), 0u8)]);
     let mut cache = HashMap::<RawEdgeKey, CachedEdge>::new();
-    let mut budget = EdgeBudget::default();
     let mut candidate_edges = Vec::new();
+    // At most `max_visited`, so a capped walk never hits the visited refusal.
+    let cap = params
+        .max_nodes
+        .map(|max_nodes| max_nodes.min(max_visited).max(1));
     let mut edge_ids = HashSet::new();
     while let Some((node, depth)) = queue.pop_front() {
         result.nodes.push((node.clone(), depth));
@@ -86,8 +119,11 @@ pub(super) fn walk(
             &params,
             &cache,
             &mut budget,
-            (depth == params.depth).then_some(&seen),
+            (depth == params.depth || result.truncated).then_some(&seen),
         )? {
+            if result.truncated && !seen.contains(neighbor) {
+                continue;
+            }
             if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(key) {
                 let (Some(src), Some(dst)) =
                     (csr.node_name_checked(key.0), csr.node_name_checked(key.2))
@@ -114,9 +150,14 @@ pub(super) fn walk(
                 candidate_edges.push(key);
             }
             if depth < params.depth && !seen.contains(neighbor) {
-                if seen.len() == DEFAULT_MAX_VISITED {
+                // After the edge filter, so a non-matching edge never reports a cut.
+                if cap.is_some_and(|cap| seen.len() >= cap) {
+                    result.truncated = true;
+                    continue;
+                }
+                if seen.len() == max_visited {
                     return Err(NodeDbError::program_limit_exceeded(format!(
-                        "graph traversal exceeds {DEFAULT_MAX_VISITED} nodes in '{}': reduce depth",
+                        "graph traversal exceeds {max_visited} nodes in '{}': reduce depth",
                         params.collection
                     )));
                 }
@@ -300,167 +341,4 @@ impl EdgeBudget {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn walk_params(start: &str, direction: Direction) -> WalkParams<'_> {
-        WalkParams {
-            collection: "graph",
-            start,
-            depth: 0,
-            direction,
-            filter: None,
-            destination: None,
-        }
-    }
-
-    #[test]
-    fn retained_edges_reject_count_and_byte_overflow() {
-        let mut count = EdgeBudget {
-            records: DEFAULT_MAX_VISITED - 1,
-            ..EdgeBudget::default()
-        };
-        count.retain("graph", 0).unwrap();
-        assert!(
-            count
-                .retain("graph", 0)
-                .unwrap_err()
-                .to_string()
-                .contains("records")
-        );
-        let mut bytes = EdgeBudget::default();
-        bytes.retain("graph", MAX_PROPERTY_BYTES).unwrap();
-        assert!(
-            bytes
-                .retain("graph", 1)
-                .unwrap_err()
-                .to_string()
-                .contains("identity and property bytes")
-        );
-        assert_eq!(bytes.records, 1);
-        assert_eq!(bytes.bytes, MAX_PROPERTY_BYTES);
-    }
-    #[test]
-    fn adjacency_collection_bounds_dense_buffered_and_mixed_edges() {
-        for compact_count in [0, 2, 3] {
-            let mut csr = CsrIndex::new(crate::query::graph_ops::test_memory());
-            for i in 0..3 {
-                if i == compact_count && compact_count != 0 {
-                    csr.compact().unwrap();
-                }
-                csr.add_edge("root", "LINK", &format!("neighbor{i}"))
-                    .unwrap();
-            }
-            if compact_count == 3 {
-                csr.compact().unwrap();
-            }
-            let cache = HashMap::new();
-            let mut budget = EdgeBudget {
-                max_records: 2,
-                ..EdgeBudget::default()
-            };
-            let error = oriented_neighbors(
-                &csr,
-                "root",
-                &HashSet::new(),
-                &walk_params("root", Direction::Out),
-                &cache,
-                &mut budget,
-                None,
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("records"));
-            let mut bytes = EdgeBudget {
-                max_bytes: 1,
-                ..EdgeBudget::default()
-            };
-            assert!(
-                oriented_neighbors(
-                    &csr,
-                    "root",
-                    &HashSet::new(),
-                    &walk_params("root", Direction::Out),
-                    &cache,
-                    &mut bytes,
-                    None,
-                )
-                .unwrap_err()
-                .to_string()
-                .contains("identity and property bytes")
-            );
-        }
-    }
-
-    #[test]
-    fn both_deduplicates_self_loops_before_charging_identity_budget() {
-        let mut csr = CsrIndex::new(crate::query::graph_ops::test_memory());
-        for (src, dst) in [("a", "b"), ("b", "a"), ("a", "a")] {
-            csr.add_edge(src, "LINK", dst).unwrap();
-        }
-        let mut budget = EdgeBudget {
-            max_records: 3,
-            ..EdgeBudget::default()
-        };
-        let edges = oriented_neighbors(
-            &csr,
-            "a",
-            &HashSet::new(),
-            &walk_params("a", Direction::Both),
-            &HashMap::new(),
-            &mut budget,
-            None,
-        )
-        .unwrap();
-        assert_eq!(edges.len(), 3);
-        assert_eq!(budget.records, 3);
-        assert_eq!(budget.bytes, 18);
-    }
-    #[test]
-    fn boundary_adjacency_skips_undiscovered_nodes_before_cache_charging() {
-        let mut csr = CsrIndex::new(crate::query::graph_ops::test_memory());
-        for (src, dst) in [("a", "a"), ("a", "outside"), ("incoming", "a"), ("a", "b")] {
-            csr.add_edge(src, "LINK", dst).unwrap();
-        }
-        let cache = HashMap::new();
-        let discovered = HashSet::from(["a".to_owned()]);
-        let mut zero = EdgeBudget {
-            max_records: 1,
-            max_bytes: 6,
-            ..EdgeBudget::default()
-        };
-        let edges = oriented_neighbors(
-            &csr,
-            "a",
-            &HashSet::new(),
-            &walk_params("a", Direction::Both),
-            &cache,
-            &mut zero,
-            Some(&discovered),
-        )
-        .unwrap();
-        assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0].1, "a");
-        assert_eq!(zero.records, 1);
-        assert_eq!(zero.bytes, 6);
-        let discovered = HashSet::from(["a".to_owned(), "b".to_owned()]);
-        let mut boundary = EdgeBudget {
-            max_records: 2,
-            max_bytes: 12,
-            ..EdgeBudget::default()
-        };
-        let edges = oriented_neighbors(
-            &csr,
-            "a",
-            &HashSet::new(),
-            &walk_params("a", Direction::Both),
-            &cache,
-            &mut boundary,
-            Some(&discovered),
-        )
-        .unwrap();
-        assert_eq!(edges.len(), 2);
-        assert!(edges.iter().any(|(_, neighbor)| *neighbor == "b"));
-        assert_eq!(boundary.records, 2);
-        assert_eq!(boundary.bytes, 12);
-    }
-}
+mod tests;
