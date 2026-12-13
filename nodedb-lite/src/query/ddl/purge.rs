@@ -110,6 +110,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         writes.extend(crate::query::kv_ops::indexes::kv_row_deletes(&*self.storage, name).await?);
         writes.extend(self.document_history_deletes(name).await?);
         writes.extend(label_clear::collection_deletes(self.storage.as_ref(), name).await?);
+        let stored_edges =
+            crate::nodedb::graph_edges::stored_edge_deletes(self.storage.as_ref(), name).await?;
+        if !stored_edges.is_empty() {
+            writes.extend(stored_edges);
+            writes.push(crate::engine::graph::checkpoint::incomplete_op()?);
+        }
         let (text_writes, text) = self.fts_state.prepare_collection_drop(name)?;
         writes.extend(text_writes);
         let mut sparse =
