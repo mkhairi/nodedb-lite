@@ -164,8 +164,7 @@ impl FtsCollectionManager {
                 .memtable()
                 .with_scope_postings(0, 0, key.scope(), |postings| {
                     postings
-                        .values()
-                        .flat_map(|list| list.iter().map(|posting| posting.doc_id.0))
+                        .flat_map(|(_, list)| list.iter().map(|posting| posting.doc_id.0))
                         .collect()
                 })
                 .unwrap_or_default();

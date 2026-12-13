@@ -75,7 +75,7 @@ pub(super) fn indexed_tokens(
             let mut terms = DocTerms::default();
             for (term, list) in postings {
                 for posting in list.iter().filter(|p| p.doc_id == surrogate) {
-                    terms.add(term.as_str(), &posting.positions, posting.term_freq);
+                    terms.add(term, &posting.positions, posting.term_freq);
                 }
             }
             terms.into_tokens()
@@ -95,7 +95,7 @@ pub(super) fn indexed_tokens_by_surrogate(
             for (term, list) in postings {
                 for posting in list.iter() {
                     by_surrogate.entry(posting.doc_id.0).or_default().add(
-                        term.as_str(),
+                        term,
                         &posting.positions,
                         posting.term_freq,
                     );

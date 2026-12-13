@@ -59,7 +59,7 @@ impl FtsCollectionManager {
             index
                 .memtable()
                 .with_scope_postings(0, 0, key.scope(), |postings| {
-                    for list in postings.values() {
+                    for (_, list) in postings {
                         surrogates.extend(list.iter().map(|posting| posting.doc_id.0));
                     }
                 });
