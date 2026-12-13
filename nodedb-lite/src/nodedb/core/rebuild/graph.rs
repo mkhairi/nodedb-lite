@@ -5,12 +5,13 @@
 //! `rebuild_graph_indices` is called from `open_inner` when
 //! `restore_csr_indices` returns an empty map, when a checkpoint the catalog
 //! names did not restore, or when the stored CSR checkpoints are behind the
-//! committed edge rows. It replaces every restored CSR. Two passes:
+//! committed edge rows. It replaces every restored CSR. Three passes:
 //!
 //! - Pass 1 — CRDT edge scan. Every edge write, from the API or from SQL,
 //!   stores its edge document in the `__edges__{collection}` CRDT collection.
 //! - Pass 2 — `Namespace::GraphHistory` scan for bitemporal collections. It
 //!   covers edges whose CRDT snapshot was not flushed before exit.
+//! - Pass 3 — stored edge rows, the edges kept outside the CRDT engine.
 //!
 //! The edge rows hold no node labels. The rebuild installs every label from
 //! the node label source rows once the edges are in.
@@ -183,6 +184,26 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     })?;
                 indexed.insert(tuple);
             }
+        }
+
+        // ── Pass 3: stored edge rows ──────────────────────────────────────────
+        // Edges written by `graph_put_stored_edges` have no CRDT row.
+        for (collection, edge) in
+            crate::nodedb::graph_edges::read_stored_edges(self.storage.as_ref()).await?
+        {
+            let slot = rebuilt
+                .entry(collection.clone())
+                .or_insert_with(|| Arc::new(CsrIndex::new(memory.clone())));
+            let csr = cow_csr_mut(slot, &memory)?;
+            let (src, dst) = (edge.src.as_str(), edge.dst.as_str());
+            csr.add_edge_weighted_with_id(src, &edge.label, dst, &edge.edge_id, 1.0)
+                .map_err(|error| {
+                    let message = format!("graph rebuild rejected stored edge '{collection}'/'{edge}': {error}; inspect the graph data and memory limits");
+                    NodeDbError::from_wire(
+                        NodeDbError::from(crate::error::LiteError::from(error)).code(),
+                        message,
+                    )
+                })?;
         }
 
         // ── Node labels from their source rows ────────────────────────────────

@@ -14,6 +14,7 @@ mod labels;
 mod pending;
 mod publication;
 mod remote;
+mod stored;
 
 pub(crate) use block::apply_block_passes;
 pub(crate) use check::check_edge_count;
@@ -23,6 +24,7 @@ pub(crate) use handles::EdgeUnitHandles;
 pub(crate) use insert::{EdgeInsert, insert_edges};
 pub(crate) use labels::write_node_labels;
 pub(crate) use remote::{check_remote_edge_key, remote_edge_prior};
+pub(crate) use stored::{read_stored_edges, stored_edge_deletes};
 
 #[cfg(test)]
 mod prepared_block_tests;
