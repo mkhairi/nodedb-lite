@@ -168,7 +168,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// collection's rows. It reads keys only, decodes no vectors, and does not
     /// load the index or take the HNSW or id-map locks.
     pub async fn vector_ids(&self, collection: &str) -> NodeDbResult<Vec<String>> {
-        crate::engine::vector::durable::list_doc_ids(&*self.storage, collection)
+        let key = crate::engine::vector::VectorIndexKey::new(collection, "");
+        crate::engine::vector::durable::list_doc_ids(&*self.storage, &key)
             .await
             .map_err(NodeDbError::storage)
     }

@@ -179,32 +179,36 @@ pub(crate) async fn load_collection<S: StorageEngine>(
 
 /// Document ids with a durable vector row in `collection`, sorted.
 ///
-/// Reads keys only: values pass through the streaming scan undecoded, so a
-/// row that [`load_collection`] would skip as malformed still counts here.
-/// Ids are cut after [`index_prefix`], whose length field fixes where the
-/// index key ends, so `c1` never matches rows of `c10`.
+/// Reads keys only, in pages, so no vector is decoded. Ids are cut after
+/// [`index_prefix`], whose length field fixes where the index label ends, so
+/// `c1` never matches rows of `c10`.
 pub(crate) async fn list_doc_ids<S: StorageEngine>(
     storage: &S,
-    collection: &str,
+    collection: &crate::engine::vector::VectorIndexKey,
 ) -> Result<Vec<String>, LiteError> {
-    let prefix = index_prefix(collection);
+    let prefix = index_prefix(collection)?;
     let mut ids: Vec<String> = Vec::new();
-    storage
-        .scan_prefix_streaming(Namespace::Vector, &prefix, &mut |(row_key, _)| {
-            match row_key
-                .get(prefix.len()..)
-                .and_then(|b| std::str::from_utf8(b).ok())
-            {
-                Some(doc_id) => ids.push(doc_id.to_owned()),
-                None => tracing::warn!(
-                    collection,
-                    "durable vector row has a non-UTF-8 key; skipping"
-                ),
-            }
-            Ok(true)
-        })
-        .await?;
-    ids.sort_unstable();
+    let mut start = prefix.clone();
+    'pages: loop {
+        let keys = storage
+            .scan_keys_range(Namespace::Vector, Some(&start), None, 1024)
+            .await?;
+        let Some(last) = keys.last() else {
+            break;
+        };
+        let mut next = last.clone();
+        next.push(0);
+        for row_key in &keys {
+            // Keys are ordered, so the first one outside the prefix ends the index.
+            let Some(doc_id) = row_key.strip_prefix(prefix.as_slice()) else {
+                break 'pages;
+            };
+            let doc_id = std::str::from_utf8(doc_id)
+                .map_err(|_| invalid_row(row_key, "durable row id is not UTF-8"))?;
+            ids.push(doc_id.to_owned());
+        }
+        start = next;
+    }
     Ok(ids)
 }
 
