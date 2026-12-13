@@ -173,6 +173,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 filter: edge_filter,
                 destination: None,
                 staged: Some(&staged_edges),
+                max_nodes: None,
             },
         )?;
         let nodes = result

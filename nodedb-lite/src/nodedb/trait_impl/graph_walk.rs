@@ -29,6 +29,8 @@ pub(super) struct WalkResult {
     pub nodes: Vec<(String, u8)>,
     pub edges: Vec<SubGraphEdge>,
     pub parents: HashMap<String, String>,
+    /// `max_nodes` refused at least one matching, undiscovered neighbour.
+    pub truncated: bool,
 }
 
 type RawEdgeKey = (u32, u32, u32, u32);
@@ -48,6 +50,9 @@ pub(super) struct WalkParams<'a> {
     /// The edge rows a transaction block wrote, by edge id. A row there
     /// gives the edge's properties in place of its stored row.
     pub staged: Option<&'a std::collections::BTreeMap<String, Option<loro::LoroValue>>>,
+    /// Keep at most this many nodes, the start included. Zero keeps the start.
+    /// `None` keeps every node within `depth`.
+    pub max_nodes: Option<usize>,
 }
 
 pub(super) fn walk(
@@ -59,6 +64,7 @@ pub(super) fn walk(
         nodes: Vec::new(),
         edges: Vec::new(),
         parents: HashMap::new(),
+        truncated: false,
     };
     if !csr.contains_node(params.start) {
         return Ok(result);
@@ -73,6 +79,13 @@ pub(super) fn walk(
     let mut budget = EdgeBudget::default();
     let mut candidate_edges = Vec::new();
     let mut edge_ids = HashSet::new();
+    let cap = params
+        .max_nodes
+        .map(|max| max.clamp(1, DEFAULT_MAX_VISITED));
+    // Discovery is breadth-first, so the cap keeps the nodes nearest the
+    // start. Once it refuses a node, the visited set stops growing: every
+    // later node collects only edges to nodes already kept.
+    let mut closed = false;
     while let Some((node, depth)) = queue.pop_front() {
         result.nodes.push((node.clone(), depth));
         if params.destination == Some(node.as_str()) {
@@ -85,8 +98,11 @@ pub(super) fn walk(
             &params,
             &cache,
             &mut budget,
-            (depth == params.depth).then_some(&seen),
+            (depth == params.depth || closed).then_some(&seen),
         )? {
+            if closed && !seen.contains(neighbor) {
+                continue;
+            }
             if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(key) {
                 let (Some(src), Some(dst)) =
                     (csr.node_name_checked(key.0), csr.node_name_checked(key.2))
@@ -114,6 +130,11 @@ pub(super) fn walk(
                 candidate_edges.push(key);
             }
             if depth < params.depth && !seen.contains(neighbor) {
+                if cap.is_some_and(|cap| seen.len() >= cap) {
+                    result.truncated = true;
+                    closed = true;
+                    continue;
+                }
                 if seen.len() == DEFAULT_MAX_VISITED {
                     return Err(NodeDbError::program_limit_exceeded(format!(
                         "graph traversal exceeds {DEFAULT_MAX_VISITED} nodes in '{}': reduce depth",
@@ -323,6 +344,7 @@ mod tests {
             filter: None,
             destination: None,
             staged: None,
+            max_nodes: None,
         }
     }
 
