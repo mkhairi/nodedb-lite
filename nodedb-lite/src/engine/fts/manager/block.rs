@@ -187,9 +187,13 @@ impl FtsCollectionManager {
         field: &str,
         fields: &HashMap<String, Value>,
     ) -> String {
-        let texts = super::fields::selected_texts(fields, self.declaration_for(collection));
+        let declaration = self.declaration_for(collection);
+        let texts = super::fields::selected_texts(fields, declaration);
         if field.is_empty() {
             return super::fields::joined_text(&texts);
+        }
+        if declaration.is_some_and(|declaration| !declaration.per_field) {
+            return String::new();
         }
         texts
             .into_iter()
