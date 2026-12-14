@@ -261,3 +261,204 @@ async fn write_stored_edges_admitted<S: StorageEngine>(
     csr_state.lock_or_recover().set_needs_complete(true);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::pagedb_storage::PagedbStorageMem;
+    use nodedb_client::NodeDbGraph;
+
+    fn node(id: &str) -> NodeId {
+        NodeId::from_validated(id.to_owned())
+    }
+
+    async fn open() -> std::sync::Arc<NodeDbLite<PagedbStorageMem>> {
+        let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+        NodeDbLite::open(storage).await.unwrap()
+    }
+
+    /// A flush after stored edge writes leaves the checkpoints complete, so
+    /// the next open restores the CSR and does not rebuild it. A later
+    /// stored edge write marks them incomplete again.
+    #[tokio::test]
+    async fn a_flush_completes_the_checkpoints_and_a_later_write_reopens_them() {
+        let db = open().await;
+        let (a, b, c) = (node("a"), node("b"), node("c"));
+        db.graph_put_stored_edges("g", &[(&a, "E", &b)])
+            .await
+            .unwrap();
+        assert!(!checkpoint::is_complete(db.storage.as_ref()).await.unwrap());
+        db.flush().await.unwrap();
+        assert!(checkpoint::is_complete(db.storage.as_ref()).await.unwrap());
+        db.graph_put_stored_edges("g", &[(&a, "E", &c)])
+            .await
+            .unwrap();
+        assert!(!checkpoint::is_complete(db.storage.as_ref()).await.unwrap());
+    }
+
+    /// A purge removes the stored rows, so a rebuild cannot bring the edges
+    /// back.
+    #[tokio::test]
+    async fn a_purge_removes_the_stored_rows() {
+        let db = open().await;
+        let (a, b) = (node("a"), node("b"));
+        db.graph_put_stored_edges("g", &[(&a, "E", &b)])
+            .await
+            .unwrap();
+        db.graph_put_stored_edges("other", &[(&a, "E", &b)])
+            .await
+            .unwrap();
+        db.query_engine.purge_collection_local("g").await.unwrap();
+        let left = read_stored_edges(db.storage.as_ref()).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0, "other");
+        db.rebuild_graph_indices().await.unwrap();
+        assert!(!db.csr.lock_or_recover().contains_key("g"));
+        assert!(db.csr.lock_or_recover().contains_key("other"));
+    }
+
+    /// The edge count of the CSR checkpoint the store holds for `collection`.
+    async fn checkpoint_edges(db: &NodeDbLite<PagedbStorageMem>, collection: &str) -> usize {
+        let bytes = match db.storage.as_graph_segment_ext() {
+            Some(ext) => ext
+                .open_graph_segment(collection)
+                .await
+                .unwrap()
+                .map(|bytes| bytes.to_vec()),
+            None => db
+                .storage
+                .get(Namespace::Graph, format!("csr:{collection}").as_bytes())
+                .await
+                .unwrap()
+                .map(|envelope| crate::storage::checksum::unwrap(&envelope).unwrap()),
+        }
+        .expect("the flush stored a CSR checkpoint");
+        crate::engine::graph::index::CsrIndex::from_checkpoint(
+            &bytes,
+            crate::query::graph_ops::test_memory(),
+        )
+        .unwrap()
+        .unwrap()
+        .edge_count()
+    }
+
+    /// Stored edge writes move the tracker total exactly as the same CRDT
+    /// edge writes do, so `total_mem_bytes` stays right.
+    #[tokio::test]
+    async fn stored_edge_writes_keep_the_tracker_total() {
+        let stored = open().await;
+        let crdt = open().await;
+        let (a, b, c) = (node("a"), node("b"), node("c"));
+        stored
+            .graph_put_stored_edges("g", &[(&a, "E", &b), (&a, "E", &c)])
+            .await
+            .unwrap();
+        for to in [&b, &c] {
+            crdt.graph_insert_edge("g", &a, to, "E", None)
+                .await
+                .unwrap();
+        }
+        let total =
+            |db: &NodeDbLite<PagedbStorageMem>| db.csr_state.lock_or_recover().total_mem_bytes();
+        assert!(total(&stored) > 0);
+        assert_eq!(total(&stored), total(&crdt));
+        let before = total(&stored);
+
+        stored
+            .graph_delete_stored_edge("g", &a, "E", &b)
+            .await
+            .unwrap();
+        let edge = EdgeId::try_first(a.clone(), b.clone(), "E").unwrap();
+        crdt.graph_delete_edge("g", &edge).await.unwrap();
+        assert!(total(&stored) < before);
+        assert_eq!(total(&stored), total(&crdt));
+        assert_eq!(
+            total(&stored),
+            stored.csr_state.lock_or_recover().collection_mem_bytes("g")
+        );
+    }
+
+    /// A stored edge insert and delete mark the graph dirty, so a selective
+    /// flush stores the CSR checkpoint each time.
+    #[tokio::test]
+    async fn stored_edge_writes_mark_the_graph_for_the_next_flush() {
+        let db = open().await;
+        let (a, b, c) = (node("a"), node("b"), node("c"));
+        db.graph_put_stored_edges("g", &[(&a, "E", &b)])
+            .await
+            .unwrap();
+        db.flush().await.unwrap();
+        assert!(!db.csr_state.lock_or_recover().is_dirty());
+        assert_eq!(checkpoint_edges(&db, "g").await, 1);
+
+        db.graph_put_stored_edges("g", &[(&a, "E", &c)])
+            .await
+            .unwrap();
+        assert!(db.csr_state.lock_or_recover().is_dirty());
+        db.flush().await.unwrap();
+        assert!(!db.csr_state.lock_or_recover().is_dirty());
+        assert_eq!(checkpoint_edges(&db, "g").await, 2);
+
+        db.graph_delete_stored_edge("g", &a, "E", &b).await.unwrap();
+        assert!(db.csr_state.lock_or_recover().is_dirty());
+        db.flush().await.unwrap();
+        assert!(!db.csr_state.lock_or_recover().is_dirty());
+        assert_eq!(checkpoint_edges(&db, "g").await, 1);
+        assert!(checkpoint::is_complete(db.storage.as_ref()).await.unwrap());
+    }
+
+    /// A delete of an edge that is not stored, in a collection with no CSR,
+    /// still leaves the CSR checkpoint complete after the next flush.
+    #[tokio::test]
+    async fn a_remove_that_finds_no_csr_leaves_the_checkpoint_completable() {
+        let db = open().await;
+        let (a, b) = (node("a"), node("b"));
+        db.graph_put_stored_edges("g", &[(&a, "E", &b)])
+            .await
+            .unwrap();
+        db.flush().await.unwrap();
+        db.graph_delete_stored_edge("none", &a, "E", &b)
+            .await
+            .unwrap();
+        assert!(!checkpoint::is_complete(db.storage.as_ref()).await.unwrap());
+        db.flush().await.unwrap();
+        assert!(checkpoint::is_complete(db.storage.as_ref()).await.unwrap());
+    }
+
+    /// A stored edge write recharges only the graph engine. A full recompute
+    /// would replace the vector and CRDT charges set here.
+    #[tokio::test]
+    async fn stored_edge_writes_recharge_only_the_graph() {
+        const SENTINEL: usize = 7_777;
+        let db = open().await;
+        let charge = |engine| {
+            nodedb_mem::ScopedMemory::new(
+                std::sync::Arc::clone(&db.governor),
+                nodedb_types::DatabaseId::DEFAULT,
+                nodedb_types::TenantId::new(0),
+                engine,
+            )
+            .charge(SENTINEL)
+        };
+        *db.vector_mem_token.lock_or_recover() = Some(charge(nodedb_mem::EngineId::Vector));
+        *db.crdt_mem_token.lock_or_recover() = Some(charge(nodedb_mem::EngineId::Crdt));
+        let size = |slot: &std::sync::Mutex<Option<nodedb_mem::ReservationToken>>| {
+            slot.lock_or_recover().as_ref().map(|token| token.size())
+        };
+        let (a, b) = (node("a"), node("b"));
+        db.graph_put_stored_edges("g", &[(&a, "E", &b)])
+            .await
+            .unwrap();
+        let graph = db.csr_state.lock_or_recover().total_mem_bytes();
+        assert!(graph > 0);
+        assert_eq!(size(&db.graph_mem_token), Some(graph));
+        assert_eq!(size(&db.vector_mem_token), Some(SENTINEL));
+        assert_eq!(size(&db.crdt_mem_token), Some(SENTINEL));
+
+        db.graph_delete_stored_edge("g", &a, "E", &b).await.unwrap();
+        let graph = db.csr_state.lock_or_recover().total_mem_bytes();
+        assert_eq!(size(&db.graph_mem_token), Some(graph));
+        assert_eq!(size(&db.vector_mem_token), Some(SENTINEL));
+        assert_eq!(size(&db.crdt_mem_token), Some(SENTINEL));
+    }
+}
