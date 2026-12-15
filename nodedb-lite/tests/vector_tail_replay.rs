@@ -19,10 +19,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use nodedb_client::NodeDb;
+use nodedb_client::{NodeDb, NodeDbGraph};
 use nodedb_lite::engine::vector::DistanceMetric;
 use nodedb_lite::engine::vector::distance::distance;
-use nodedb_lite::{Encryption, LiteConfig, NodeDbLite, PagedbStorageDefault};
+use nodedb_lite::{Encryption, LiteConfig, NodeDbLite, PagedbStorageDefault, StorageEngine};
+use nodedb_types::Namespace;
+use nodedb_types::document::Document;
+use nodedb_types::graph::Direction;
+use nodedb_types::id::NodeId;
+use nodedb_types::text_search::TextSearchParams;
+use nodedb_types::value::Value;
 
 type Db = Arc<NodeDbLite<PagedbStorageDefault>>;
 
@@ -50,6 +56,16 @@ async fn open(path: &Path) -> Db {
 async fn exit_unflushed(db: Db) {
     db.shutdown().await;
     drop(db);
+}
+
+/// The stored graph checkpoints of the closed store at `path`.
+async fn stored_graphs(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+    PagedbStorageDefault::open(path, Encryption::Plaintext)
+        .await
+        .expect("open storage")
+        .scan_prefix(Namespace::Vector, b"hnsw:")
+        .await
+        .expect("scan graph checkpoints")
 }
 
 /// A deterministic vector per seed, from xorshift64*.
@@ -154,6 +170,7 @@ async fn one_insert_after_flush_replays_onto_the_checkpoint() {
     insert(&db, "late", &late).await;
     rows.insert("late".into(), late.clone());
     exit_unflushed(db).await;
+    let trailing = stored_graphs(&path).await;
 
     let db = open(&path).await;
     // A replay keeps the checkpoint's 50 nodes and inserts 1. A rebuild holds 50 live nodes.
@@ -166,7 +183,25 @@ async fn one_insert_after_flush_replays_onto_the_checkpoint() {
     assert_eq!(hits[0].0, "late", "{hits:?}");
     assert!(hits[0].1 < SELF, "{hits:?}");
     assert_every_row_found(&db, &rows).await;
-    db.shutdown().await;
+    db.flush().await.expect("flush");
+    exit_unflushed(db).await;
+    let flushed = stored_graphs(&path).await;
+    assert_eq!(flushed.len(), 1);
+    assert!(
+        flushed != trailing,
+        "the open replayed the graph, so the flush must store it"
+    );
+
+    // The flushed replay restores as it is, so the next flush has no graph to store.
+    let db = open(&path).await;
+    assert_eq!(nodes(&db), (51, 50));
+    assert_every_row_found(&db, &rows).await;
+    db.flush().await.expect("flush");
+    exit_unflushed(db).await;
+    assert!(
+        stored_graphs(&path).await == flushed,
+        "the open replayed or rebuilt the graph instead of restoring it"
+    );
 }
 
 /// A delete and an overwrite after the last flush replay onto the checkpoint.
@@ -355,4 +390,116 @@ async fn replay_serves_the_rows_a_rebuild_serves() {
         replay.shutdown().await;
         rebuild.shutdown().await;
     }
+}
+
+/// An open that rebuilt a graph leaves it dirty, so the next flush stores the rebuild.
+#[tokio::test]
+async fn rebuild_at_open_is_stored_by_the_next_flush() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("never_flushed.db");
+    let db = open(&path).await;
+    let rows = fill(&db, 50, false).await;
+    exit_unflushed(db).await;
+    assert!(stored_graphs(&path).await.is_empty());
+
+    // No checkpoint exists, so the open rebuilds the graph from the rows.
+    let db = open(&path).await;
+    assert_eq!(nodes(&db), (49, 49));
+    db.flush().await.expect("flush");
+    exit_unflushed(db).await;
+    let flushed = stored_graphs(&path).await;
+    assert_eq!(flushed.len(), 1, "the flush stored no graph checkpoint");
+
+    let db = open(&path).await;
+    assert_every_row_found(&db, &rows).await;
+    db.flush().await.expect("flush");
+    exit_unflushed(db).await;
+    assert!(
+        stored_graphs(&path).await == flushed,
+        "the open rebuilt the graph instead of restoring the checkpoint"
+    );
+}
+
+async fn text_hits(db: &Db) -> Vec<String> {
+    db.text_search(
+        "docs",
+        "",
+        "replaytoken",
+        10,
+        TextSearchParams::default(),
+        None,
+    )
+    .await
+    .expect("text_search")
+    .into_iter()
+    .map(|hit| hit.id)
+    .collect()
+}
+
+async fn out_edges(db: &Db, from: &NodeId) -> Vec<NodeId> {
+    db.graph_traverse("g", from, 1, Direction::Out, None)
+        .await
+        .expect("graph_traverse")
+        .edges
+        .into_iter()
+        .filter(|edge| &edge.from == from)
+        .map(|edge| edge.to)
+        .collect()
+}
+
+/// A text or graph index the open rebuilt reports dirty too, and the next flush stores it.
+#[tokio::test]
+async fn text_and_graph_rebuilds_at_open_are_stored_by_the_next_flush() {
+    let directory = tempfile::tempdir().unwrap();
+
+    let path = directory.path().join("text.db");
+    let db = open(&path).await;
+    let mut document = Document::new("t1");
+    document.set("body", Value::String("replaytoken".into()));
+    db.document_put("docs", document)
+        .await
+        .expect("document_put");
+    exit_unflushed(db).await;
+    let db = open(&path).await;
+    assert!(
+        db.is_dirty(),
+        "the open rebuilt the text index, so a flush must store it"
+    );
+    assert_eq!(text_hits(&db).await, ["t1"]);
+    db.flush().await.expect("flush");
+    db.shutdown().await;
+    drop(db);
+    let db = open(&path).await;
+    assert!(
+        !db.is_dirty(),
+        "the open restored the text checkpoint, so it rebuilt nothing"
+    );
+    assert_eq!(text_hits(&db).await, ["t1"]);
+    db.shutdown().await;
+    drop(db);
+
+    let path = directory.path().join("graph.db");
+    let from = NodeId::try_new("a").expect("node id");
+    let to = NodeId::try_new("b").expect("node id");
+    let db = open(&path).await;
+    db.graph_put_stored_edges("g", &[(&from, "LINK", &to)])
+        .await
+        .expect("graph_put_stored_edges");
+    exit_unflushed(db).await;
+    let db = open(&path).await;
+    assert!(
+        db.is_dirty(),
+        "the open rebuilt the graph index, so a flush must store it"
+    );
+    assert_eq!(out_edges(&db, &from).await, std::slice::from_ref(&to));
+    db.flush().await.expect("flush");
+    db.shutdown().await;
+    drop(db);
+    let db = open(&path).await;
+    assert!(
+        !db.is_dirty(),
+        "the open restored the graph checkpoint, so it rebuilt nothing"
+    );
+    assert_eq!(out_edges(&db, &from).await, [to]);
+    db.shutdown().await;
 }
