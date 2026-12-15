@@ -18,11 +18,14 @@ use super::phase1::FlushPlan;
 
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Epoch-fenced commit of metadata, completeness markers, and dirty flags under `permit`.
+    ///
+    /// Returns `false` when an epoch fence skipped a captured artifact, which then stays dirty.
     pub(super) async fn commit_flush_plan(
         &self,
         mut plan: FlushPlan,
         _permit: &TextMutationPermit,
-    ) -> NodeDbResult<()> {
+    ) -> NodeDbResult<bool> {
+        let mut committed_all = true;
         if let Some(vector_cap) = plan.vector.take() {
             let mut commit_ops = Vec::new();
             let mut committed_stamps = Vec::new();
@@ -30,6 +33,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             for item in vector_cap.items {
                 let unchanged =
                     !item.invalidated && self.vector_state.key_epoch(&item.key) == item.epoch;
+                committed_all &= unchanged;
                 match item.kind {
                     VectorFlushKind::Checkpoint {
                         mut prepared,
@@ -57,6 +61,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             for (key, ep) in vector_cap.removed {
                 if self.vector_state.key_epoch(&key) == ep {
                     committed_removed.push((key, ep));
+                } else {
+                    committed_all = false;
                 }
             }
 
@@ -70,6 +76,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 } else {
                     false
                 };
+            committed_all &= meta_committed || !meta_needed;
 
             if !commit_ops.is_empty() {
                 self.storage.batch_write(&commit_ops).await?;
@@ -132,6 +139,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 cat_ep_opt,
                 false,
             );
+            committed_all &= all_clean;
             if all_clean && csr_cap.needs_complete && available {
                 crate::engine::graph::checkpoint::persist_complete(self.storage.as_ref())
                     .await
@@ -148,6 +156,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .spatial
                 .lock_or_recover()
                 .commit_selective_flush(spatial_cap.epoch, false);
+            committed_all &= committed;
             if committed && available && spatial_cap.needs_complete {
                 crate::engine::spatial::trust::persist_complete(self.storage.as_ref())
                     .await
@@ -164,6 +173,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 let can_complete =
                     self.fts_state.checkpoint_trusted() && !manager.has_degraded_collections();
                 let committed = manager.commit_selective_flush(fts_epoch, false);
+                committed_all &= committed;
                 (committed && can_complete && fts_needs_complete)
                     .then(|| manager.declaration_revisions())
             };
@@ -188,6 +198,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .manager
                 .lock_or_recover()
                 .commit_selective_flush(sparse_cap.epoch, false);
+            committed_all &= committed;
             if committed
                 && available
                 && (sparse_cap.has_public_sources || sparse_cap.needs_complete)
@@ -221,6 +232,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.last_flushed_source_seq
                 .store(plan.source_seq, Ordering::Release);
         }
-        Ok(())
+        Ok(committed_all)
     }
 }

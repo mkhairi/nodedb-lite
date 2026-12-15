@@ -51,6 +51,22 @@ impl SpatialIndexManager {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
+    /// Mark every R-tree, the catalog, the entry counter and the trust marker
+    /// dirty, so the next flush rewrites them.
+    pub(crate) fn mark_all_dirty(&mut self) {
+        if self.indices.is_empty() {
+            return;
+        }
+        for key in self.indices.keys() {
+            self.removed_trees.remove(key);
+            self.dirty_trees.insert(key.clone());
+        }
+        self.catalog_dirty = true;
+        self.next_id_dirty = true;
+        self.needs_complete = true;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
     /// Mark trees rebuilt at open, recording any previously present trees that vanished.
     pub(crate) fn finish_open_rebuild(&mut self, prior_keys: HashSet<(String, String)>) {
         if prior_keys.is_empty() && self.indices.is_empty() {

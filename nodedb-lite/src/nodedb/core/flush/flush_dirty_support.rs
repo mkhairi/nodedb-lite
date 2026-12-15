@@ -25,6 +25,7 @@ pub(super) struct FlushCounters {
     pub(super) graph_write_names: std::sync::Mutex<Vec<String>>,
     pub(super) graph_deletes: AtomicUsize,
     pub(super) vector_writes: AtomicUsize,
+    pub(super) vector_checkpoint_puts: AtomicUsize,
     pub(super) fts_writes: AtomicUsize,
     pub(super) fts_deletes: AtomicUsize,
     pub(super) spatial_writes: AtomicUsize,
@@ -40,6 +41,7 @@ impl FlushCounters {
         self.graph_write_names.lock().unwrap().clear();
         self.graph_deletes.store(0, Ordering::SeqCst);
         self.vector_writes.store(0, Ordering::SeqCst);
+        self.vector_checkpoint_puts.store(0, Ordering::SeqCst);
         self.fts_writes.store(0, Ordering::SeqCst);
         self.fts_deletes.store(0, Ordering::SeqCst);
         self.spatial_writes.store(0, Ordering::SeqCst);
@@ -84,6 +86,15 @@ impl StorageEngine for CountingStorage {
             .await
     }
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
+        let checkpoints = ops
+            .iter()
+            .filter(|op| {
+                matches!(op, WriteOp::Put { ns: Namespace::Vector, key, .. } if key.starts_with(b"hnsw:"))
+            })
+            .count();
+        self.counters
+            .vector_checkpoint_puts
+            .fetch_add(checkpoints, Ordering::SeqCst);
         self.inner.batch_write(ops).await
     }
     async fn count(&self, ns: Namespace) -> Result<u64, LiteError> {

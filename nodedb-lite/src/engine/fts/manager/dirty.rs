@@ -39,6 +39,22 @@ impl FtsCollectionManager {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
+    /// Mark every index, the surrogate map, the catalog and the completeness
+    /// marker dirty, so the next flush rewrites them.
+    pub(crate) fn mark_all_dirty(&mut self) {
+        if self.indices.is_empty() && self.id_to_surrogate.is_empty() {
+            return;
+        }
+        for key in self.indices.keys() {
+            self.removed_indexes.remove(key);
+            self.dirty_indexes.insert(key.clone());
+        }
+        self.surrogates_dirty = true;
+        self.catalog_dirty = true;
+        self.needs_complete = true;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
     pub(crate) fn clear_dirty_after_restore(&mut self) {
         self.dirty_indexes.clear();
         self.removed_indexes.clear();

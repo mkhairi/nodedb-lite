@@ -43,6 +43,20 @@ impl SparseVectorManager {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
+    /// Mark every index and the completeness marker dirty, so the next flush
+    /// rewrites them.
+    pub(crate) fn mark_all_dirty(&mut self) {
+        if self.indices.is_empty() {
+            return;
+        }
+        for key in self.indices.keys() {
+            self.removed_indexes.remove(key);
+            self.dirty_indexes.insert(key.clone());
+        }
+        self.needs_complete = true;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
     pub(crate) fn clear_dirty_after_restore(&mut self) {
         self.dirty_indexes.clear();
         self.removed_indexes.clear();
