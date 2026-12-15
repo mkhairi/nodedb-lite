@@ -32,6 +32,18 @@ impl<S: StorageEngine> VectorState<S> {
         self.metadata_dirty.store(true, Ordering::Release);
     }
 
+    /// Mark every resident index and the global vector metadata dirty, whatever
+    /// their flushed stamps say. An evicted index keeps its stamp.
+    pub(crate) fn mark_all_dirty(&self) {
+        {
+            let indices = self.hnsw_indices.lock_or_recover();
+            self.flushed_stamps
+                .lock_or_recover()
+                .retain(|key, _| !indices.contains_key(key));
+        }
+        self.mark_metadata_dirty();
+    }
+
     /// Current global vector metadata epoch.
     pub(crate) fn metadata_epoch(&self) -> u64 {
         self.metadata_epoch.load(Ordering::Acquire)

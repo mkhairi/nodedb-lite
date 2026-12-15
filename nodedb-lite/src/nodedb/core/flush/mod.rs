@@ -3,6 +3,7 @@
 //! Persistence phases for `NodeDbLite::flush`.
 
 pub(crate) mod execute;
+mod full;
 mod indexes;
 mod phase1;
 mod phase2;

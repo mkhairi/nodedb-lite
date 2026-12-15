@@ -232,3 +232,124 @@ async fn drop_truncate_purge_flush_reopen_removes_derived_artifacts() {
         db.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn flush_full_rewrites_every_artifact_of_a_clean_store() {
+    let (db, counters) = open_counting().await;
+    db.graph_insert_edge("g1", &node("a"), &node("b"), "E", None)
+        .await
+        .unwrap();
+    db.vector_insert("vecs", "v1", &[1.0, 0.0], None)
+        .await
+        .unwrap();
+    let mut article = Document::new("art1");
+    article.set("body", Value::String("searchable text".into()));
+    db.document_put("articles", article).await.unwrap();
+    db.spatial_insert(
+        "places",
+        "loc",
+        "p1",
+        &SridGeometry::wgs84(Geometry::point(1.0, 2.0)),
+    )
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+    assert!(!db.is_dirty());
+
+    // A clean store gives a selective flush nothing to write.
+    counters.reset();
+    db.flush().await.unwrap();
+    assert_eq!(counters.graph_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.vector_checkpoint_puts.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.fts_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.spatial_writes.load(Ordering::SeqCst), 0);
+
+    // `flush_full` rewrites each artifact anyway.
+    counters.reset();
+    db.flush_full().await.unwrap();
+    assert_eq!(
+        *counters.graph_write_names.lock().unwrap(),
+        vec!["g1".to_string()]
+    );
+    assert!(counters.vector_checkpoint_puts.load(Ordering::SeqCst) > 0);
+    assert!(counters.fts_writes.load(Ordering::SeqCst) > 0);
+    assert!(counters.spatial_writes.load(Ordering::SeqCst) > 0);
+    assert!(!db.is_dirty());
+    assert!(
+        crate::engine::graph::checkpoint::is_complete(db.storage.as_ref())
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn flush_full_holds_admission_through_phase_2_and_commits() {
+    let (db, counters) = open_counting().await;
+    db.graph_insert_edge("g1", &node("a"), &node("b"), "E", None)
+        .await
+        .unwrap();
+    db.flush().await.unwrap();
+    db.graph_insert_edge("g1", &node("b"), &node("c"), "E", None)
+        .await
+        .unwrap();
+
+    // Pause `flush_full` inside its Phase 2 graph write.
+    counters
+        .pause_next_graph_write
+        .store(true, Ordering::SeqCst);
+    let flusher = Arc::clone(&db);
+    let flush_task = tokio::spawn(async move { flusher.flush_full().await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        counters.graph_write_entered.notified(),
+    )
+    .await
+    .unwrap();
+
+    // A writer cannot take admission between Phase 2 and Phase 3, so Phase 3 has nothing to yield to.
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            db.fts_state.admit_exclusive(),
+        )
+        .await
+        .is_err(),
+        "flush_full must hold exclusive admission through Phase 2"
+    );
+
+    counters.graph_write_release.notify_one();
+    flush_task.await.unwrap().unwrap();
+    assert!(!db.csr_state.lock_or_recover().is_dirty());
+    assert!(
+        crate::engine::graph::checkpoint::is_complete(db.storage.as_ref())
+            .await
+            .unwrap()
+    );
+    drop(db.fts_state.admit_exclusive().await.unwrap());
+    let trav = db
+        .graph_traverse("g1", &node("a"), 3, Direction::Out, None)
+        .await
+        .unwrap();
+    assert_eq!(trav.edges.len(), 2);
+}
+
+#[tokio::test]
+async fn flush_full_waits_for_the_writer_that_holds_admission() {
+    let (db, _counters) = open_counting().await;
+    db.graph_insert_edge("g1", &node("a"), &node("b"), "E", None)
+        .await
+        .unwrap();
+    let writer = db.fts_state.admit_exclusive().await.unwrap();
+    let mut full = Box::pin(db.flush_full());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut full)
+            .await
+            .is_err(),
+        "flush_full must not return while a writer holds admission"
+    );
+    assert!(db.csr_state.lock_or_recover().is_dirty());
+
+    drop(writer);
+    full.await.unwrap();
+    assert!(!db.is_dirty());
+}

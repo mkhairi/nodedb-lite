@@ -57,7 +57,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let Some(permit) = self.fts_state.try_admit_exclusive()? else {
             return Ok(());
         };
-        self.commit_flush_plan(plan, &permit).await
+        self.commit_flush_plan(plan, &permit).await.map(|_| ())
     }
 
     /// Flush while the caller already holds both `flush_lock` and `permit`.
@@ -66,7 +66,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             return Ok(());
         };
         self.execute_flush_io(&mut plan).await?;
-        self.commit_flush_plan(plan, permit).await
+        self.commit_flush_plan(plan, permit).await.map(|_| ())
     }
 }
 

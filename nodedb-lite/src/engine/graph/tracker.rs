@@ -117,6 +117,20 @@ impl CsrTracker {
         self.bump_epoch(collection);
     }
 
+    /// Mark every collection of `map` and the catalog dirty without changing
+    /// cached byte counts, so the next flush rewrites every CSR checkpoint.
+    pub(crate) fn mark_all_dirty(&mut self, map: &HashMap<String, Arc<CsrIndex>>) {
+        if map.is_empty() {
+            return;
+        }
+        for name in map.keys() {
+            self.mark_dirty_unchanged_bytes(name);
+        }
+        self.catalog_dirty = true;
+        self.catalog_epoch = self.catalog_epoch.wrapping_add(1);
+        self.needs_complete = true;
+    }
+
     /// Recompute cached bytes once after a full replacement (`RemoteEdgeRefresh::Whole`).
     pub(crate) fn record_recomputed(&mut self, collection: &str, csr: &CsrIndex) {
         self.record_mutation(collection, csr.estimated_memory_bytes());
