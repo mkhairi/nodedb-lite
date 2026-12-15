@@ -133,19 +133,20 @@ pub(super) async fn scan_range_in_txn<V: Vfs + Clone>(
     limit: usize,
 ) -> Result<Vec<KvPair>, LiteError> {
     let start_key = prefix_key(ns, start);
-    let end_key = ns_end(ns);
     // `scan` materialises every record from `start` to the end of the
-    // namespace before the caller sees any of them, so taking `limit`
-    // afterwards read the whole tree anyway, and paging through a namespace
-    // was quadratic. `scan_from` pushes the bound into the B+ tree walk. It
-    // has no end key, so the namespace boundary is enforced here.
+    // namespace before `limit` applies, so paging with it was quadratic.
+    // `scan_from` bounds the walk by count only. It reads past the namespace
+    // end until it holds `limit` rows, so `usize::MAX` reads the rest of the
+    // store. The namespace byte prefixes every key in `ns`, so this prefix
+    // scan stops at `limit` rows or at the namespace end, whichever comes
+    // first. The byte budget stays open.
     let raw = txn
-        .scan_from(&start_key, limit)
+        .scan_prefix_from_bounded(&[ns as u8], &start_key, limit, usize::MAX)
         .await
         .map_err(LiteError::from)?;
     Ok(raw
+        .entries
         .into_iter()
-        .take_while(|(k, _)| k.as_ref() < end_key.as_slice())
         .map(|(k, v)| (strip_prefix(&k).to_vec(), v.to_vec()))
         .collect())
 }
@@ -240,7 +241,7 @@ mod tests {
     use super::*;
     use pagedb::vfs::memory::MemVfs;
 
-    use crate::storage::engine::StorageEngine;
+    use crate::storage::engine::{StorageEngine, WriteOp};
     use crate::storage::pagedb_storage::PagedbStorageMem;
 
     #[tokio::test]
@@ -457,9 +458,9 @@ mod tests {
     /// `scan_range` must page: successive bounded calls walk the namespace in
     /// order, return at most `limit`, and stop at the namespace boundary.
     ///
-    /// The boundary half is the risk in bounding the walk. The underlying pagedb
-    /// `scan_from` takes a count and no end key, so without an explicit stop a
-    /// page near the end of one namespace would spill into the next one's records.
+    /// The boundary half is the risk in bounding the walk. A walk bounded by
+    /// count alone has no end key, so a page near the end of one namespace
+    /// would spill into the next one's records.
     #[tokio::test]
     async fn scan_range_pages_in_order_and_stops_at_the_namespace_boundary() {
         let s = make_storage().await;
@@ -495,5 +496,46 @@ mod tests {
             seen, expected,
             "paging must yield every record once, in order"
         );
+    }
+
+    /// An unbounded or large `scan_range` limit must stop the walk at the end
+    /// of the namespace.
+    ///
+    /// `load_last_applied` passes `usize::MAX`. The returned rows are the same
+    /// either way, so the test counts page fetches. A walk that runs to the end
+    /// of the store fetches every leaf of the later namespace.
+    #[tokio::test]
+    async fn large_scan_range_limit_fetches_no_pages_past_the_namespace() {
+        let s = make_storage().await;
+        s.put(Namespace::Meta, b"applied:a", b"1").await.unwrap();
+        s.put(Namespace::Meta, b"applied:b", b"2").await.unwrap();
+        // `Vector` sorts right after `Meta`. 2,000 rows of 256 bytes fill over
+        // 100 leaves at a 4 KiB page.
+        let ops: Vec<WriteOp> = (0..2_000u32)
+            .map(|i| WriteOp::Put {
+                ns: Namespace::Vector,
+                key: format!("v:{i:06}").into_bytes(),
+                value: vec![0; 256],
+            })
+            .collect();
+        s.batch_write(&ops).await.unwrap();
+
+        let expected = vec![
+            (b"applied:a".to_vec(), b"1".to_vec()),
+            (b"applied:b".to_vec(), b"2".to_vec()),
+        ];
+        for limit in [usize::MAX, 1_000_000] {
+            let stats = s.db.stats().await.unwrap();
+            let before = stats.buffer_pool_hits + stats.buffer_pool_misses;
+            let rows = s
+                .scan_range(Namespace::Meta, b"applied:", limit)
+                .await
+                .unwrap();
+            let stats = s.db.stats().await.unwrap();
+            let fetched = stats.buffer_pool_hits + stats.buffer_pool_misses - before;
+            assert_eq!(rows, expected);
+            // The root-to-leaf path plus the leaf where `Meta` ends.
+            assert!(fetched <= 8, "limit {limit} fetched {fetched} pages");
+        }
     }
 }
