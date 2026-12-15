@@ -3,7 +3,7 @@
 //!
 //! Each case flushes once, so a graph checkpoint exists, then commits more
 //! writes and drops the handle without a flush. The reopen finds a checkpoint
-//! whose stamp trails the committed config and rebuilds from the source rows.
+//! whose stamp trails the committed config and replays the source rows onto it.
 
 use super::vector_checkpoint_storage::ControlledStorage;
 use crate::{
@@ -102,6 +102,67 @@ async fn bitemporal_collection_reopens_without_flush() {
     let storage = ControlledStorage::new().await;
     write_then_close(&storage, "hist").await;
     reopen_searches_and_accepts_inserts(&storage, "hist").await;
+}
+
+/// A replaying open leaves the index in the vector dirty set with no flushed
+/// stamp. The next flush stores a checkpoint at the committed stamp, and the
+/// open after it restores that checkpoint, tombstone included, and replays nothing.
+#[tokio::test]
+async fn replayed_index_stays_dirty_until_a_flush_stores_it() {
+    let storage = ControlledStorage::new().await;
+    write_then_close(&storage, "plain").await;
+
+    let db = open(&storage).await;
+    let key = db
+        .vector_state
+        .hnsw_indices
+        .lock_or_recover()
+        .keys()
+        .next()
+        .cloned()
+        .unwrap();
+    let nodes = |db: &NodeDbLite<ControlledStorage>| {
+        db.vector_state.hnsw_indices.lock_or_recover()[&key].len()
+    };
+    // The replay tombstones `a` and appends `b`. A rebuild would hold `b` only.
+    assert_eq!(nodes(&db), 2);
+    assert!(
+        db.vector_state
+            .dirty_keys()
+            .iter()
+            .any(|(dirty, _)| dirty == &key),
+        "the replayed graph must be in the vector dirty set"
+    );
+    assert!(
+        !db.vector_state
+            .flushed_stamps
+            .lock_or_recover()
+            .contains_key(&key)
+    );
+    db.flush().await.unwrap();
+    assert!(!db.vector_state.has_dirty());
+    let committed = db.vector_state.index_configs.lock_or_recover()[&key].stamp();
+    let raw = key.checkpoint_key().unwrap();
+    let envelope = db
+        .storage
+        .get(Namespace::Vector, &raw)
+        .await
+        .unwrap()
+        .expect("the flush stored a graph checkpoint");
+    let stored = crate::engine::vector::checkpoint::decode_checkpoint(&raw, &envelope).unwrap();
+    assert_eq!(stored.stamp, committed);
+    drop(db);
+
+    let db = open(&storage).await;
+    assert_eq!(nodes(&db), 2);
+    assert_eq!(
+        db.vector_state.flushed_stamps.lock_or_recover().get(&key),
+        Some(&committed),
+        "the open must restore the stored checkpoint"
+    );
+    assert!(!db.vector_state.has_dirty());
+    assert_eq!(ids(&db, "plain", "", &[0.0, 1.0]).await, vec!["b"]);
+    db.shutdown().await;
 }
 
 /// Declare `vp` vector-primary on `embedding`, as an inbound schema announcement does.

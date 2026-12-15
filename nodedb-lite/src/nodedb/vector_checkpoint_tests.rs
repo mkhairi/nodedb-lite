@@ -84,6 +84,7 @@ async fn backing_and_checkpoint_errors_keep_residency_and_current_vectors() {
         .unwrap();
     drop(db);
     let db = open(&storage).await;
+    // The reopen replays the overwrite onto the checkpoint. The old node stays as a tombstone.
     assert_eq!(
         db.vector_state
             .hnsw_indices
@@ -91,7 +92,7 @@ async fn backing_and_checkpoint_errors_keep_residency_and_current_vectors() {
             .get(&key())
             .unwrap()
             .len(),
-        1
+        2
     );
     assert_eq!(resident_vector(&db), vec![0.0, 1.0]);
 

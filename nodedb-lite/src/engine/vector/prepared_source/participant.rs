@@ -4,7 +4,7 @@
 //! The batch holds the source rows and the advanced config only. The live
 //! graph is derived state. It takes the mutations in place after commit, and
 //! a flush checkpoints it. A crash before that flush leaves a checkpoint whose
-//! stamp trails the committed config, so the next load rebuilds from the rows.
+//! stamp trails the committed config, so the next load replays the rows onto it.
 use super::memory::PreparedMemory;
 use super::{VectorPreparationLease, VectorSourceMutation};
 use crate::{

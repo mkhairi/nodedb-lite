@@ -122,7 +122,7 @@ impl<S: StorageEngine> PreparedSourcePublication for PreparedVectorSource<S> {
         }
         if !indices.contains_key(&key) {
             // A graph evicted after preparation stays cold.
-            // Its checkpoint trails the committed stamp, so its next load rebuilds from rows.
+            // Its checkpoint trails the committed stamp, so its next load replays the rows onto it.
             if resident || dim == 0 {
                 notes.defer_drop(codes);
                 return notes;
