@@ -64,14 +64,31 @@ pub(crate) async fn restore_index_with_budget<S: StorageEngine>(
         superseded = graph
             .as_ref()
             .is_some_and(|graph| checkpoint_superseded(&config, graph));
+        let trailing = budget.is_none()
+            && graph
+                .as_ref()
+                .is_some_and(|graph| checkpoint_trails(&config, graph));
         if let Some(graph) = graph
-            && graph.stamp == config.stamp()
+            && (graph.stamp == config.stamp() || trailing)
         {
             match HnswIndex::from_checkpoint(&graph.bytes) {
-                Ok(Some(index)) if checkpoint_matches(&config, &index) => {
+                // Replay compares and inserts f32 rows, so it takes no dtype conversion.
+                Ok(Some(index))
+                    if checkpoint_matches(&config, &index)
+                        && (!trailing || index.dtype() == config.params.dtype) =>
+                'restore: {
                     #[cfg(not(target_arch = "wasm32"))]
                     let mut index = index;
-                    let (ids, spans) = checked_metadata(&raw, &index, graph.bindings, graph.spans)?;
+                    let (ids, spans) =
+                        match checked_metadata(&raw, &index, graph.bindings, graph.spans) {
+                            Ok(metadata) => metadata,
+                            // A trailing checkpoint is a cache. Invalid metadata rebuilds from the rows.
+                            Err(error) if trailing => {
+                                cache_error = Some(error);
+                                break 'restore;
+                            }
+                            Err(error) => return Err(error),
+                        };
                     let inline = (0..index.len()).all(|node| {
                         u32::try_from(node)
                             .ok()
@@ -101,7 +118,13 @@ pub(crate) async fn restore_index_with_budget<S: StorageEngine>(
                             Err(error) => cache_error = Some(error),
                         }
                     }
-                    if ready {
+                    if ready && trailing {
+                        if let Some(loaded) =
+                            replay_tail(storage, key, index, ids, spans, &config).await?
+                        {
+                            return Ok(Some(loaded));
+                        }
+                    } else if ready {
                         let from_checkpoint = index.dtype() == config.params.dtype;
                         let index = if !from_checkpoint {
                             crate::engine::vector::reconfigure::rebuild(
@@ -184,6 +207,105 @@ fn checkpoint_superseded(
     graph.bindings.is_empty()
         || graph.stamp.incarnation != config.incarnation
         || graph.stamp.revision < config.revision
+}
+
+/// `graph` holds this incarnation at an earlier revision, so the committed rows replay onto it.
+///
+/// A checkpoint without bindings holds no node a replay could keep.
+fn checkpoint_trails(
+    config: &StoredVectorConfig,
+    graph: &crate::engine::vector::checkpoint::StoredGraphCheckpoint,
+) -> bool {
+    !graph.bindings.is_empty()
+        && graph.stamp.incarnation == config.incarnation
+        && graph.stamp.revision < config.revision
+}
+
+/// Bring a trailing checkpoint level with the committed rows of `key`.
+///
+/// The rows are the truth, so the result serves what a rebuild from them serves.
+/// A binding loses its node to a tombstone when its row is gone, its row holds
+/// another vector, or its node is soft-deleted. Each row without a binding then
+/// takes a new node, in row order, as a committed write does. The spans of the
+/// documents this changes drop, so every cut reads them as it reads a rebuild.
+/// The graph takes a new generation, as a rebuild does.
+///
+/// Returns `None` when `key` has no rows. The caller then restarts the index empty.
+async fn replay_tail<S: StorageEngine>(
+    storage: &S,
+    key: &VectorIndexKey,
+    mut index: HnswIndex,
+    mut ids: IndexIdMap,
+    spans: IndexSpans,
+    config: &StoredVectorConfig,
+) -> Result<Option<LoadedVectorIndex>, LiteError> {
+    let rows = crate::engine::vector::durable::load_collection(storage, key).await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let by_doc: std::collections::HashMap<&str, &[f32]> = rows
+        .iter()
+        .map(|(doc, vector)| (doc.as_str(), vector.as_slice()))
+        .collect();
+    let mut stale = Vec::new();
+    for (doc, node) in ids.iter() {
+        let current = match by_doc.get(doc) {
+            Some(row) => !index.is_deleted(node) && same_bits(&index.vector_f32(node)?, row),
+            None => false,
+        };
+        if !current {
+            stale.push((doc.to_owned(), node));
+        }
+    }
+    let mut changed = std::collections::HashSet::new();
+    for (doc, node) in stale {
+        ids.unbind_doc(&doc);
+        index.delete(node);
+        changed.insert(doc);
+    }
+    for (doc, vector) in rows {
+        if ids.node(&doc).is_some() {
+            continue;
+        }
+        nodedb_vector::error::check_dim(config.dim, vector.len())?;
+        let node = u32::try_from(index.len()).map_err(|_| LiteError::Corrupted {
+            detail: format!("vector index {key} exceeds node IDs; export and rebuild"),
+        })?;
+        index.insert(vector)?;
+        ids.bind(&doc, node);
+        changed.insert(doc);
+    }
+    let spans = if changed.is_empty() {
+        spans
+    } else {
+        IndexSpans::from_entries(
+            spans
+                .to_entries()
+                .into_iter()
+                .filter(|(_, doc, _, _)| !changed.contains(doc))
+                .collect(),
+        )
+    };
+    let mut config = config.clone();
+    config.graph_generation = nodedb_types::id_gen::uuid_v7();
+    Ok(Some(LoadedVectorIndex {
+        index,
+        ids,
+        spans,
+        config,
+        // The replayed graph matches no stored checkpoint, so the open leaves
+        // it without a flushed stamp and the next flush stores it.
+        from_checkpoint: false,
+    }))
+}
+
+/// Whether two vectors hold the same bits, so a NaN element compares equal to itself.
+fn same_bits(left: &[f32], right: &[f32]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left.to_bits() == right.to_bits())
 }
 
 fn checkpoint_matches(config: &StoredVectorConfig, index: &HnswIndex) -> bool {
