@@ -29,6 +29,7 @@ use super::delete::DeleteGroup;
 use super::handles::EdgeUnitHandles;
 use super::insert::{EdgeInsert, refuse_valid_time_without_history};
 use super::pending::PendingPasses;
+use super::stored::stored_edge_delete;
 
 /// Stage every `(collection, edges)` insert group into `block`. Returns
 /// each edge's id, in group order, then input order.
@@ -130,12 +131,14 @@ pub(super) async fn stage_deletes<S: StorageEngine>(
                 None => handles.crdt.lock_or_recover().exists(&edge_coll, key),
             };
             live += u64::from(exists);
+            let mut ends = vec![stored_edge_delete(collection, key)];
             if bitemporal {
-                let ends =
+                ends.extend(
                     history::edge_delete_ops(handles.storage.as_ref(), collection, key, system_to)
-                        .await?;
-                graph.record_delete(collection, key, ends);
+                        .await?,
+                );
             }
+            graph.record_delete(collection, key, ends);
         }
         {
             let rows: Vec<(&str, CrdtUnitWrite<'_>)> = group

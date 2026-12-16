@@ -20,6 +20,7 @@ use crate::storage::engine::StorageEngine;
 use super::check::checked_edge_id;
 use super::handles::EdgeUnitHandles;
 use super::pending::PendingPasses;
+use super::stored::stored_edge_delete;
 
 /// The distinct edges of one collection a delete unit removes, each with
 /// the key its CRDT row and history rows sit under.
@@ -97,11 +98,17 @@ async fn delete_edges_admitted<S: StorageEngine>(
     handles.admission.commits.check_available()?;
     let gates = handles.gates.lock_all(&collections).await;
     let system_to = next_system_ordinal(permit.ordinal_admission());
-    let mut history_ops = Vec::new();
+    let mut writes = Vec::new();
     for &(collection, ref group) in &targets {
+        // The batch holds an edge unit, so it also stores the incomplete CSR marker.
+        writes.extend(
+            group
+                .iter()
+                .map(|(_, key)| stored_edge_delete(collection, key)),
+        );
         if history::is_bitemporal(handles.storage.as_ref(), collection).await? {
             for (_, key) in group {
-                history_ops.extend(
+                writes.extend(
                     history::edge_delete_ops(handles.storage.as_ref(), collection, key, system_to)
                         .await?,
                 );
@@ -154,6 +161,6 @@ async fn delete_edges_admitted<S: StorageEngine>(
     }
     steps.check()?;
 
-    super::publication::publish(handles, units, history_ops, steps, system_to).await?;
+    super::publication::publish(handles, units, writes, steps, system_to).await?;
     Ok(live)
 }
