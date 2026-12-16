@@ -7,8 +7,11 @@
 
 use super::vector_checkpoint_storage::ControlledStorage;
 use crate::{
-    LiteConfig, NodeDbLite, nodedb::LockExt, query::physical_visitor::LiteDataPlaneVisitor,
-    storage::engine::StorageEngine,
+    LiteConfig, NodeDbLite,
+    engine::vector::{VectorIndexKey, checkpoint},
+    nodedb::LockExt,
+    query::physical_visitor::LiteDataPlaneVisitor,
+    storage::{engine::StorageEngine, vector_segment_ext::VectorSegmentExt},
 };
 use nodedb_client::NodeDb;
 use nodedb_physical::{PhysicalTaskVisitor, physical_plan::VectorOp};
@@ -18,8 +21,9 @@ use nodedb_types::{
     DatabaseId, Namespace, QualifiedCollection, Surrogate, Value, VectorQuantization,
     VectorStorageDtype,
 };
+use nodedb_vector::segment_backing::VectorSegmentBacking;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 async fn open(storage: &ControlledStorage) -> Arc<NodeDbLite<ControlledStorage>> {
     let config = LiteConfig {
@@ -162,6 +166,133 @@ async fn replayed_index_stays_dirty_until_a_flush_stores_it() {
     );
     assert!(!db.vector_state.has_dirty());
     assert_eq!(ids(&db, "plain", "", &[0.0, 1.0]).await, vec!["b"]);
+    db.shutdown().await;
+}
+
+/// The vector `purged_fixture` gives `x`.
+const PURGED: [f32; 2] = [0.0, 1.0];
+
+/// A bitemporal collection whose stored checkpoint holds the ended span and the
+/// tombstoned node of the deleted document `x`.
+async fn purged_fixture(
+    storage: &ControlledStorage,
+) -> (Arc<NodeDbLite<ControlledStorage>>, VectorIndexKey) {
+    let db = open(storage).await;
+    db.execute_sql("CREATE COLLECTION hist WITH (bitemporal=true)", &[])
+        .await
+        .unwrap();
+    for (id, vector) in [("keep", [1.0, 0.0]), ("x", PURGED)] {
+        db.vector_insert("hist", id, &vector, None).await.unwrap();
+    }
+    db.vector_delete("hist", "x").await.unwrap();
+    db.flush().await.unwrap();
+    let key = VectorIndexKey::new("hist", "");
+    assert_eq!(live_spans_of(&db, &key, "x"), 1);
+    let (spans, vectors) = stored_graph(storage, &key).await;
+    assert!(spans.contains(&"x".to_string()) && vectors.contains(&PURGED.to_vec()));
+    (db, key)
+}
+
+/// The spans `doc` holds in the live span map of `key`.
+fn live_spans_of(db: &NodeDbLite<ControlledStorage>, key: &VectorIndexKey, doc: &str) -> usize {
+    db.vector_state
+        .node_spans
+        .lock_or_recover()
+        .index(key)
+        .map(|spans| spans.to_entries())
+        .unwrap_or_default()
+        .iter()
+        .filter(|(_, held, _, _)| held == doc)
+        .count()
+}
+
+/// The documents with a span and every node's vector in the stored checkpoint of `key`.
+async fn stored_graph(
+    storage: &ControlledStorage,
+    key: &VectorIndexKey,
+) -> (Vec<String>, Vec<Vec<f32>>) {
+    let raw = key.checkpoint_key().unwrap();
+    let envelope = storage
+        .get(Namespace::Vector, &raw)
+        .await
+        .unwrap()
+        .expect("a stored graph checkpoint");
+    let graph = checkpoint::decode_checkpoint(&raw, &envelope).unwrap();
+    let backing = storage
+        .open_vector_segment(&checkpoint::backing_name(key, &graph.stamp).unwrap())
+        .await
+        .unwrap()
+        .expect("the segment of the stored graph checkpoint");
+    let vectors = (0..backing.count() as u32)
+        .map(|node| backing.get_vector(node).unwrap().to_vec())
+        .collect();
+    let spans = graph.spans.into_iter().map(|(_, doc, _, _)| doc).collect();
+    (spans, vectors)
+}
+
+/// The store after the open, a compaction and a flush holds no trace of `x`.
+async fn assert_x_leaves_the_checkpoint(db: &NodeDbLite<ControlledStorage>, key: &VectorIndexKey) {
+    db.compact().await.unwrap();
+    db.flush().await.unwrap();
+    let (spans, vectors) = stored_graph(&db.storage, key).await;
+    assert!(!spans.contains(&"x".to_string()), "{spans:?}");
+    assert!(!vectors.contains(&PURGED.to_vec()), "{vectors:?}");
+    assert!(vectors.contains(&vec![1.0, 0.0]), "{vectors:?}");
+}
+
+/// A completed purge rewrites the checkpoint without the purged document, so
+/// the open that replays onto that checkpoint cannot bring it back.
+#[tokio::test]
+async fn completed_purge_leaves_nothing_for_a_replaying_open() {
+    let storage = ControlledStorage::new().await;
+    let (db, key) = purged_fixture(&storage).await;
+    db.document_purge("hist", "x").await.unwrap();
+    let (spans, vectors) = stored_graph(&storage, &key).await;
+    assert!(!spans.contains(&"x".to_string()), "{spans:?}");
+    assert!(!vectors.contains(&PURGED.to_vec()), "{vectors:?}");
+    db.vector_insert("hist", "late", &[1.0, 1.0], None)
+        .await
+        .unwrap();
+    drop(db);
+
+    let db = open(&storage).await;
+    assert_eq!(live_spans_of(&db, &key, "x"), 0);
+    assert_x_leaves_the_checkpoint(&db, &key).await;
+    db.shutdown().await;
+}
+
+/// A purge commits before it rewrites the checkpoint. When that rewrite does
+/// not land, the checkpoint still holds the purged document. An open that
+/// replays onto it must not bring back the span that keeps the node.
+#[tokio::test]
+async fn purge_without_its_checkpoint_rewrite_stays_purged_after_a_replaying_open() {
+    let storage = ControlledStorage::new().await;
+    let (db, key) = purged_fixture(&storage).await;
+    storage.reject_graph.store(true, Ordering::SeqCst);
+    db.document_purge("hist", "x")
+        .await
+        .expect_err("the checkpoint rewrite is refused");
+    assert_eq!(live_spans_of(&db, &key, "x"), 0, "the purge committed");
+    db.vector_insert("hist", "late", &[1.0, 1.0], None)
+        .await
+        .unwrap();
+    drop(db);
+    let (spans, vectors) = stored_graph(&storage, &key).await;
+    assert!(spans.contains(&"x".to_string()) && vectors.contains(&PURGED.to_vec()));
+
+    let db = open(&storage).await;
+    // `keep`, the tombstone of `x` and `late`. A rebuild holds two nodes.
+    assert_eq!(
+        db.vector_state.hnsw_indices.lock_or_recover()[&key].len(),
+        3,
+        "the open rebuilt the graph, so it proves nothing about the replay"
+    );
+    assert_eq!(
+        live_spans_of(&db, &key, "x"),
+        0,
+        "the replay brought back the span of a purged document"
+    );
+    assert_x_leaves_the_checkpoint(&db, &key).await;
     db.shutdown().await;
 }
 
