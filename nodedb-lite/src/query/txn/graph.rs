@@ -45,7 +45,8 @@ pub(crate) struct StagedGraph {
     labels: Vec<StagedLabels>,
     /// The history version each staged insert opens, per collection and edge key.
     inserts: BTreeMap<(String, String), Vec<WriteOp>>,
-    /// The writes that end the stored versions of each deleted edge.
+    /// The writes that end the stored versions of each deleted edge and
+    /// delete its stored edge row.
     ends: BTreeMap<(String, String), Vec<WriteOp>>,
 }
 
@@ -83,7 +84,8 @@ impl StagedGraph {
     }
 
     /// Record the delete of edge `key`. A version a staged insert opened
-    /// never becomes visible, so it drops. `ends` closes each stored version.
+    /// never becomes visible, so it drops. `ends` closes each stored version
+    /// and deletes the stored edge row.
     pub(crate) fn record_delete(&mut self, collection: &str, key: &str, ends: Vec<WriteOp>) {
         let slot = (collection.to_owned(), key.to_owned());
         self.inserts.remove(&slot);

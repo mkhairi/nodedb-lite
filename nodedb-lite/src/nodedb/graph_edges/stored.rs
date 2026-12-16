@@ -37,16 +37,27 @@ const STORED_EDGE_PREFIX: &[u8] = b"graph:edge:";
 /// Keys read per page by [`read_stored_edges`].
 const SCAN_PAGE: usize = 4096;
 
-/// The key of stored edge `edge` in `collection`: the prefix, the collection,
-/// a NUL, then the `EdgeId` display form.
-fn stored_edge_key(collection: &str, edge: &EdgeId) -> Vec<u8> {
-    let id = edge.to_string();
+/// The key of stored edge `id` in `collection`: the prefix, the collection,
+/// a NUL, then `id`, the `EdgeId` display form.
+fn stored_edge_key(collection: &str, id: &str) -> Vec<u8> {
     let mut key = Vec::with_capacity(STORED_EDGE_PREFIX.len() + collection.len() + 1 + id.len());
     key.extend_from_slice(STORED_EDGE_PREFIX);
     key.extend_from_slice(collection.as_bytes());
     key.push(0);
     key.extend_from_slice(id.as_bytes());
     key
+}
+
+/// The delete of stored edge `id` of `collection`. Deleting an edge that is
+/// not stored changes nothing.
+///
+/// An edge can sit in both forms. An edge delete removes both, so the rebuild
+/// at open finds neither.
+pub(super) fn stored_edge_delete(collection: &str, id: &str) -> WriteOp {
+    WriteOp::Delete {
+        ns: Namespace::Graph,
+        key: stored_edge_key(collection, id),
+    }
 }
 
 /// Every stored edge as `(collection, edge)`, read in pages of keys.
@@ -221,18 +232,14 @@ async fn write_stored_edges_admitted<S: StorageEngine>(
     // rebuilds the CSR from them.
     let mut writes = vec![checkpoint::incomplete_op()?];
     for &(src, label, dst) in edges {
-        let edge = checked_edge_id(statement, src, dst, label, "")?;
-        let key = stored_edge_key(collection, &edge);
+        let id = checked_edge_id(statement, src, dst, label, "")?.to_string();
         writes.push(match pass {
             CsrPass::Add => WriteOp::Put {
                 ns: Namespace::Graph,
-                key,
+                key: stored_edge_key(collection, &id),
                 value: Vec::new(),
             },
-            CsrPass::Remove => WriteOp::Delete {
-                ns: Namespace::Graph,
-                key,
-            },
+            CsrPass::Remove => stored_edge_delete(collection, &id),
         });
         csr_edges.push(CsrEdge {
             src: src.as_str().to_owned(),
