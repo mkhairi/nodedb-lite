@@ -119,8 +119,7 @@ pub(crate) async fn restore_index_with_budget<S: StorageEngine>(
                         }
                     }
                     if ready && trailing {
-                        if let Some(loaded) =
-                            replay_tail(storage, key, index, ids, spans, &config).await?
+                        if let Some(loaded) = replay_tail(storage, key, index, ids, &config).await?
                         {
                             return Ok(Some(loaded));
                         }
@@ -226,9 +225,10 @@ fn checkpoint_trails(
 /// The rows are the truth, so the result serves what a rebuild from them serves.
 /// A binding loses its node to a tombstone when its row is gone, its row holds
 /// another vector, or its node is soft-deleted. Each row without a binding then
-/// takes a new node, in row order, as a committed write does. The spans of the
-/// documents this changes drop, so every cut reads them as it reads a rebuild.
-/// The graph takes a new generation, as a rebuild does.
+/// takes a new node, in row order, as a committed write does. Every span drops,
+/// so a past cut reads the index as it reads a rebuild. A purge removes spans
+/// with no mark in the rows, so a checkpoint from before the purge cannot vouch
+/// for the spans it holds. The graph takes a new generation, as a rebuild does.
 ///
 /// Returns `None` when `key` has no rows. The caller then restarts the index empty.
 async fn replay_tail<S: StorageEngine>(
@@ -236,7 +236,6 @@ async fn replay_tail<S: StorageEngine>(
     key: &VectorIndexKey,
     mut index: HnswIndex,
     mut ids: IndexIdMap,
-    spans: IndexSpans,
     config: &StoredVectorConfig,
 ) -> Result<Option<LoadedVectorIndex>, LiteError> {
     let rows = crate::engine::vector::durable::load_collection(storage, key).await?;
@@ -257,11 +256,9 @@ async fn replay_tail<S: StorageEngine>(
             stale.push((doc.to_owned(), node));
         }
     }
-    let mut changed = std::collections::HashSet::new();
     for (doc, node) in stale {
         ids.unbind_doc(&doc);
         index.delete(node);
-        changed.insert(doc);
     }
     for (doc, vector) in rows {
         if ids.node(&doc).is_some() {
@@ -273,25 +270,13 @@ async fn replay_tail<S: StorageEngine>(
         })?;
         index.insert(vector)?;
         ids.bind(&doc, node);
-        changed.insert(doc);
     }
-    let spans = if changed.is_empty() {
-        spans
-    } else {
-        IndexSpans::from_entries(
-            spans
-                .to_entries()
-                .into_iter()
-                .filter(|(_, doc, _, _)| !changed.contains(doc))
-                .collect(),
-        )
-    };
     let mut config = config.clone();
     config.graph_generation = nodedb_types::id_gen::uuid_v7();
     Ok(Some(LoadedVectorIndex {
         index,
         ids,
-        spans,
+        spans: IndexSpans::default(),
         config,
         // The replayed graph matches no stored checkpoint, so the open leaves
         // it without a flushed stamp and the next flush stores it.

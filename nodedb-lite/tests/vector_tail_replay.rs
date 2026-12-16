@@ -503,3 +503,154 @@ async fn text_and_graph_rebuilds_at_open_are_stored_by_the_next_flush() {
     assert_eq!(out_edges(&db, &from).await, [to]);
     db.shutdown().await;
 }
+
+const HISTORY: &str = "hist";
+
+/// Store `id` in the bitemporal collection with `vector` in its `emb` index.
+async fn put_with_history(db: &Db, id: &str, vector: &[f32]) {
+    let mut document = Document::new(id);
+    document.set("tag", Value::String(id.into()));
+    db.document_put(HISTORY, document)
+        .await
+        .expect("document_put");
+    db.vector_insert_field(HISTORY, "emb", id, vector, None)
+        .await
+        .expect("vector_insert_field");
+}
+
+/// The ids a SQL vector search of the bitemporal collection returns, at `as_of`.
+async fn history_ids(db: &Db, query: &[f32], as_of: &str) -> Vec<String> {
+    let array = query
+        .iter()
+        .map(|value| format!("{value:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT id FROM {HISTORY} ORDER BY vector_distance(emb, ARRAY[{array}]) LIMIT 10 {as_of}"
+    );
+    db.execute_sql(&sql, &[])
+        .await
+        .unwrap_or_else(|error| panic!("SQL {sql:?}: {error}"))
+        .rows
+        .into_iter()
+        .map(|row| match &row[0] {
+            Value::String(id) => id.clone(),
+            other => panic!("id column holds {other:?}"),
+        })
+        .collect()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_millis() as i64
+}
+
+/// A millisecond cut with the writes before it and the writes after it apart.
+async fn cut_between() -> i64 {
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let cut = now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    cut
+}
+
+/// A document purged before an unclean exit stays purged after the replaying open.
+///
+/// The bitemporal collection keeps the ended span of a deleted vector, so the
+/// flush after the delete stores it in the checkpoint with the tombstoned node.
+/// `document_purge` erases the row, its history and its spans, then rewrites the
+/// checkpoint. An unrelated write after the purge leaves that checkpoint
+/// trailing, so the next open replays onto it.
+#[tokio::test]
+async fn purged_document_stays_purged_after_a_replaying_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("purged.db");
+    let db = open(&path).await;
+    db.execute_sql(
+        &format!("CREATE COLLECTION {HISTORY} WITH (bitemporal=true)"),
+        &[],
+    )
+    .await
+    .expect("create");
+    for (i, id) in ["keep", "x", "gone"].into_iter().enumerate() {
+        put_with_history(&db, id, &vector(i as u64 + 1)).await;
+    }
+    let live_cut = cut_between().await;
+    for id in ["x", "gone"] {
+        db.vector_delete_field(HISTORY, "emb", id)
+            .await
+            .expect("vector_delete_field");
+        db.document_delete(HISTORY, id).await.expect("delete");
+    }
+    db.flush().await.expect("flush");
+    let at_live_cut = format!("AS OF SYSTEM TIME {live_cut}");
+    let x = "x".to_string();
+    let ids = history_ids(&db, &vector(2), &at_live_cut).await;
+    assert!(
+        ids.contains(&x),
+        "a cut before the delete reads it: {ids:?}"
+    );
+    db.document_purge(HISTORY, "x").await.expect("purge");
+    let ids = history_ids(&db, &vector(2), &at_live_cut).await;
+    assert!(!ids.contains(&x), "{ids:?}");
+    // The purge compacted. The ended span of `gone` keeps its node.
+    assert_eq!(nodes(&db), (2, 1));
+    put_with_history(&db, "late", &vector(4)).await;
+    exit_unflushed(db).await;
+
+    let db = open(&path).await;
+    assert_eq!(
+        nodes(&db),
+        (3, 2),
+        "the open rebuilt the graph instead of replaying the tail"
+    );
+    for as_of in ["", at_live_cut.as_str()] {
+        let ids = history_ids(&db, &vector(2), as_of).await;
+        assert!(!ids.contains(&x), "{as_of:?}: {ids:?}");
+    }
+    db.compact().await.expect("compact");
+    db.flush().await.expect("flush");
+    exit_unflushed(db).await;
+
+    let db = open(&path).await;
+    for as_of in ["", at_live_cut.as_str()] {
+        let ids = history_ids(&db, &vector(2), as_of).await;
+        assert!(!ids.contains(&x), "{as_of:?}: {ids:?}");
+    }
+    db.shutdown().await;
+}
+
+/// A vector a caller erases with `vector_delete` alone leaves the checkpoint
+/// after a replaying open, a compaction and a flush.
+///
+/// The collection keeps no history, so the delete leaves a tombstoned node and
+/// no span. The replay keeps the tombstone, and the compaction removes it.
+#[tokio::test]
+async fn deleted_vector_leaves_the_checkpoint_after_a_replaying_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("deleted.db");
+    let db = open(&path).await;
+    let mut rows = fill(&db, 20, true).await;
+    let late = vector(900);
+    insert(&db, "late", &late).await;
+    rows.insert("late".into(), late);
+    exit_unflushed(db).await;
+
+    let db = open(&path).await;
+    assert_eq!(nodes(&db), (21, 20), "the open replayed the tail");
+    assert_not_held(&db, &vector(0), &id(0), rows.len()).await;
+    let outcome = db.compact().await.expect("compact");
+    assert_eq!(outcome.vector_nodes_removed, 1);
+    // A second tombstone tells a restore at the next open from a rebuild.
+    delete(&db, &id(1)).await;
+    rows.remove(&id(1));
+    db.flush().await.expect("flush");
+    exit_unflushed(db).await;
+
+    // 21 nodes: the checkpoint keeps the erased node. 19: the open rebuilt it.
+    let db = open(&path).await;
+    assert_eq!(nodes(&db), (20, 19));
+    assert_not_held(&db, &vector(0), &id(0), rows.len()).await;
+    db.shutdown().await;
+}
