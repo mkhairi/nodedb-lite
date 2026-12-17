@@ -65,9 +65,52 @@ pub(crate) async fn prepare_sparse_clear<S: StorageEngine>(
         .map(Some)
 }
 
-/// Join the batch parts of `truncates` and `sparse`, the clear
-/// [`prepare_sparse_clear`] prepared for them, to `merged`. Each cleared
-/// text ends at `stamp`.
+/// Marks each collection whose text the block's truncates clear, until it drops.
+///
+/// The block's own rows stage their text before the clear publishes. Under the
+/// mark no row takes the text its collection still holds for its own.
+pub(crate) struct TextClearMark {
+    fts: Arc<FtsState>,
+    collections: Vec<String>,
+}
+
+impl TextClearMark {
+    pub(crate) fn new(fts: &Arc<FtsState>, truncates: &BTreeMap<String, TruncateMarker>) -> Self {
+        let collections: Vec<String> = truncates
+            .iter()
+            .filter(|(_, marker)| marker.overlays == Overlays::SpatialAndText)
+            .map(|(collection, _)| collection.clone())
+            .collect();
+        let mut manager = fts.manager.lock_or_recover();
+        for collection in &collections {
+            manager.begin_clear(collection);
+        }
+        drop(manager);
+        Self {
+            fts: Arc::clone(fts),
+            collections,
+        }
+    }
+}
+
+impl Drop for TextClearMark {
+    fn drop(&mut self) {
+        let mut manager = self.fts.manager.lock_or_recover();
+        for collection in &self.collections {
+            manager.end_clear(collection);
+        }
+    }
+}
+
+/// The clears a block's truncates prepare before its own rows stage.
+pub(crate) struct PreparedClears {
+    /// The clear [`prepare_sparse_clear`] prepared.
+    pub(crate) sparse: Option<PreparedSparseClear>,
+    pub(crate) text: TextClearMark,
+}
+
+/// Join the batch parts of `truncates` and `prepared`, the clears prepared
+/// for them, to `merged`. Each cleared text ends at `stamp`.
 ///
 /// Returns a removal step for each spatial source row the batch removes.
 /// The caller queues their deletes for Origin in the same batch, in one
@@ -77,8 +120,9 @@ pub(crate) async fn prepare<S: StorageEngine>(
     merged: &mut OwnedSourceCommit<S, Vec<AnyPublication>>,
     truncates: &BTreeMap<String, TruncateMarker>,
     stamp: TextStamp,
-    sparse: Option<PreparedSparseClear>,
+    prepared: PreparedClears,
 ) -> Result<Vec<SpatialStep>, LiteError> {
+    let PreparedClears { sparse, text } = prepared;
     let mut removed = Vec::new();
     if let Some(mut sparse) = sparse {
         merged.writes.extend(sparse.take_writes());
@@ -115,14 +159,14 @@ pub(crate) async fn prepare<S: StorageEngine>(
             .get_or_insert_with(Vec::new)
             .push(AnyPublication::new(native));
     }
-    let clears: Vec<(String, Overlays)> = truncates
+    let clears: Vec<String> = truncates
         .iter()
         .filter(|(_, marker)| marker.overlays != Overlays::None)
-        .map(|(collection, marker)| (collection.clone(), marker.overlays))
+        .map(|(collection, _)| collection.clone())
         .collect();
     if !clears.is_empty() {
         // Every spatial source row of a cleared collection leaves in the batch.
-        for (collection, _) in &clears {
+        for collection in &clears {
             let deletes = crate::engine::spatial::source::collection_deletes(
                 engine.storage.as_ref(),
                 collection,
@@ -134,21 +178,13 @@ pub(crate) async fn prepare<S: StorageEngine>(
         merged
             .writes
             .push(crate::engine::spatial::trust::incomplete_op()?);
-        {
-            let mut manager = engine.fts_state.manager.lock_or_recover();
-            for (collection, overlays) in &clears {
-                if *overlays == Overlays::SpatialAndText {
-                    manager.begin_clear(collection);
-                }
-            }
-        }
         merged
             .publication
             .get_or_insert_with(Vec::new)
             .push(AnyPublication::new(OverlayClear {
                 spatial: Arc::clone(&engine.spatial),
-                fts: Arc::clone(&engine.fts_state),
                 clears,
+                text,
                 stamp,
             }));
     }
@@ -186,21 +222,12 @@ pub(crate) async fn finish<S: StorageEngine>(
 /// removed source row.
 struct OverlayClear {
     spatial: Arc<Mutex<SpatialIndexManager>>,
-    fts: Arc<FtsState>,
-    clears: Vec<(String, Overlays)>,
+    /// The collections whose R-tree entries clear.
+    clears: Vec<String>,
+    /// The collections whose text clears too.
+    text: TextClearMark,
     /// The stamp each cleared text ends at.
     stamp: TextStamp,
-}
-
-impl Drop for OverlayClear {
-    fn drop(&mut self) {
-        let mut manager = self.fts.manager.lock_or_recover();
-        for (collection, overlays) in &self.clears {
-            if *overlays == Overlays::SpatialAndText {
-                manager.end_clear(collection);
-            }
-        }
-    }
 }
 
 impl PreparedSourcePublication for OverlayClear {
@@ -208,29 +235,24 @@ impl PreparedSourcePublication for OverlayClear {
     fn expose(self, _commit: CommitId) -> PublishNotes {
         let Self {
             spatial,
-            fts,
             clears,
+            text: TextClearMark { fts, collections },
             stamp,
         } = &self;
         let mut notes = PublishNotes::new();
         {
             let mut spatial = spatial.lock_or_recover();
-            for (collection, _) in clears {
+            for collection in clears {
                 notes.defer_drop(spatial.clear_collection(collection));
             }
         }
-        let text: Vec<&String> = clears
-            .iter()
-            .filter(|(_, overlays)| *overlays == Overlays::SpatialAndText)
-            .map(|(collection, _)| collection)
-            .collect();
-        if text.is_empty() {
+        if collections.is_empty() {
             return notes;
         }
         let mut manager = fts.manager.lock_or_recover();
         // Each collection's text ends even when an earlier one fails.
         let mut released: Result<(), LiteError> = Ok(());
-        for collection in text {
+        for collection in collections {
             let cleared = manager
                 .end_collection_text(collection, *stamp)
                 .and_then(|()| {

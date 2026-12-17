@@ -124,7 +124,12 @@ pub(crate) async fn prepare_columnar_derived_with<S: StorageEngine>(
     } else {
         None
     };
-    writes.push(crate::engine::fts::checkpoint::checkpoint_incomplete_op()?);
+    if text
+        .as_ref()
+        .is_some_and(|(text, _)| text.changes_checkpoint())
+    {
+        writes.push(crate::engine::fts::checkpoint::checkpoint_incomplete_op()?);
+    }
     Ok(PreparedDerivedPublication {
         fts: Arc::clone(ctx.fts),
         indexes: Arc::clone(ctx.indexes),

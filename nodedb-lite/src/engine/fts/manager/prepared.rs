@@ -3,12 +3,12 @@
 //! Prepared text statements stage changes against the live indexes, then apply them in place.
 //!
 //! Preparation copies no index. It stages each change as a step and reserves only
-//! the growth. The source batch commits the derived writes, including the
-//! incomplete-checkpoint marker. Publication then applies the steps to the live
-//! indexes. Text admission serializes source writes from preparation through
-//! publication, so the live indexes a statement staged against are the ones it
-//! applies to. Publication then releases the id of each document the steps leave
-//! held by no index.
+//! the growth. The source batch commits the derived writes. When a step changes
+//! an index, the batch also marks the checkpoint incomplete. Publication then
+//! applies the steps to the live indexes. Text admission serializes source writes
+//! from preparation through publication, so the live indexes a statement staged
+//! against are the ones it applies to. Publication then releases the id of each
+//! document the steps leave held by no index.
 
 use crate::engine::fts::{FtsIndexKey, LiteFtsIndex};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -74,6 +74,24 @@ pub(crate) struct PreparedCollectionMutation {
 pub(crate) enum TextPreparation {
     Publish(PreparedCollectionMutation),
     Suspend { collection: String, reason: String },
+}
+
+impl TextPreparation {
+    /// Whether publication changes what a checkpoint stores.
+    ///
+    /// Such a change also makes the manager dirty, so the next flush writes the
+    /// checkpoint and marks it complete. A statement that changes nothing
+    /// leaves the stored checkpoint equal to the text of the committed rows.
+    pub(crate) fn changes_checkpoint(&self) -> bool {
+        match self {
+            Self::Publish(prepared) => {
+                !prepared.steps.is_empty()
+                    || !prepared.created.is_empty()
+                    || !prepared.surrogates.forward.is_empty()
+            }
+            Self::Suspend { .. } => true,
+        }
+    }
 }
 
 pub(crate) struct PreparedTextRow<'a> {
@@ -229,7 +247,8 @@ impl FtsCollectionManager {
             let pairs = match version.body {
                 Some(Value::Object(fields)) => {
                     if let Some(surrogate) = surrogate {
-                        stage.index_version(surrogate, fields, version.stamp)?;
+                        let keeps_geohash = version.geohash.is_some();
+                        stage.index_version(surrogate, fields, version.stamp, keeps_geohash)?;
                     }
                     super::fields::selected_texts(fields, stage.declaration())
                         .into_iter()

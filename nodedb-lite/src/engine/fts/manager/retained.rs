@@ -15,17 +15,20 @@ use crate::error::LiteError;
 
 #[path = "retained_cost.rs"]
 mod cost;
+#[path = "retained_row.rs"]
+mod row;
 
 pub(super) use cost::{
-    DENSE_SLOT_BYTES, history_bytes_by_surrogate, history_bytes_in, history_bytes_of,
+    DENSE_SLOT_BYTES, estimate_row, history_bytes_by_surrogate, history_bytes_in,
     reserve_history_bytes,
 };
 #[cfg(test)]
 pub(super) use cost::{ROW_METADATA_BYTES, posting_cost};
 use cost::{
-    estimate_row, live_footprint, max_surrogate_slot_after_removal, memory, memtable_row_bytes,
-    overflow, projected_live_bytes, reserve_base_bytes, reserve_write_bytes,
+    live_footprint, max_surrogate_slot_after_removal, memory, memtable_rows, overflow,
+    projected_live_bytes, reserve_base_bytes, reserve_write_bytes,
 };
+pub(super) use row::RowText;
 
 /// One ended version keeping a reservation until its ending ordinal is purged.
 struct HistoryEntry {
@@ -38,7 +41,7 @@ pub(super) struct RetainedIndex {
     base: Option<ReservationToken>,
     live_token: Option<ReservationToken>,
     dense_slots: usize,
-    row_estimated_bytes: HashMap<u32, usize>,
+    rows: HashMap<u32, RowText>,
     row_bytes_sum: usize,
     /// Kept ended versions by ending ordinal (for bitemporal collections).
     kept_history: BTreeMap<i64, Vec<HistoryEntry>>,
@@ -56,7 +59,7 @@ pub(super) struct LeaseGrowth {
     live_delta: Option<ReservationToken>,
     live_delta_bytes: usize,
     dense_slots: usize,
-    rows: HashMap<u32, Option<usize>>,
+    rows: HashMap<u32, Option<RowText>>,
     kept_history: Vec<(i64, HistoryEntry)>,
     transient: Vec<(i64, HistoryEntry)>,
 }
@@ -123,17 +126,17 @@ impl LeaseGrowth {
         tokens: &[String],
     ) -> Result<(), LiteError> {
         let row = estimate_row(key, tokens)?;
-        if row == 0 {
+        if row.bytes == 0 {
             self.reserve_retract(surrogate);
             return Ok(());
         }
         let next_slots = self.dense_slots.max(surrogate.0 as usize + 1);
         let projected = projected_live_bytes(
             live.map_or(0, |live| live.row_bytes_sum),
-            live.map(|live| &live.row_estimated_bytes),
+            live.map(|live| &live.rows),
             next_slots,
             &self.rows,
-            Some((surrogate.0, row)),
+            Some((surrogate.0, row.bytes)),
             key,
         )?;
         let reserved = live
@@ -230,33 +233,24 @@ impl RetainedIndex {
         }
         let mut next_slots = self.dense_slots.max(dense_slots);
         let mut removed_top = false;
-        for (surrogate, next_opt) in rows {
-            let prev = self
-                .row_estimated_bytes
-                .get(&surrogate)
-                .copied()
-                .unwrap_or(0);
-            let next = next_opt.unwrap_or(0);
+        for (surrogate, next) in rows {
+            let prev = self.rows.get(&surrogate).map_or(0, |row| row.bytes);
             self.row_bytes_sum = self
                 .row_bytes_sum
                 .checked_sub(prev)
-                .and_then(|s| s.checked_add(next))
+                .and_then(|s| s.checked_add(next.map_or(0, |row| row.bytes)))
                 .ok_or_else(|| overflow(key))?;
-            if next > 0 {
-                self.row_estimated_bytes.insert(surrogate, next);
+            if let Some(next) = next {
+                self.rows.insert(surrogate, next);
             } else {
-                self.row_estimated_bytes.remove(&surrogate);
+                self.rows.remove(&surrogate);
                 if surrogate as usize + 1 >= next_slots {
                     removed_top = true;
                 }
             }
         }
         if removed_top {
-            next_slots = self
-                .row_estimated_bytes
-                .keys()
-                .max()
-                .map_or(0, |id| *id as usize + 1);
+            next_slots = self.rows.keys().max().map_or(0, |id| *id as usize + 1);
         }
         self.dense_slots = next_slots;
         let target_live = live_footprint(key, self.dense_slots, self.row_bytes_sum)?;
@@ -384,16 +378,12 @@ impl RetainedIndex {
         key: &FtsIndexKey,
         surrogate: Surrogate,
     ) {
-        let Some(prev) = self.row_estimated_bytes.remove(&surrogate.0) else {
+        let Some(prev) = self.rows.remove(&surrogate.0) else {
             return;
         };
-        self.row_bytes_sum = self.row_bytes_sum.saturating_sub(prev);
+        self.row_bytes_sum = self.row_bytes_sum.saturating_sub(prev.bytes);
         if surrogate.0 as usize + 1 == self.dense_slots {
-            self.dense_slots = self
-                .row_estimated_bytes
-                .keys()
-                .max()
-                .map_or(0, |id| *id as usize + 1);
+            self.dense_slots = self.rows.keys().max().map_or(0, |id| *id as usize + 1);
         }
         let target = self
             .dense_slots
@@ -406,7 +396,7 @@ impl RetainedIndex {
     pub(super) fn clear_live(&mut self) {
         self.dense_slots = 0;
         self.row_bytes_sum = 0;
-        self.row_estimated_bytes.clear();
+        self.rows.clear();
         self.live_token = None;
     }
 
@@ -429,24 +419,20 @@ impl RetainedIndex {
         tokens: &[String],
     ) -> Result<(), LiteError> {
         let new_row = estimate_row(key, tokens)?;
-        if new_row == 0 {
+        if new_row.bytes == 0 {
             self.release_live(governor, key, surrogate);
             return Ok(());
         }
-        let prev_row = self
-            .row_estimated_bytes
-            .get(&surrogate.0)
-            .copied()
-            .unwrap_or(0);
+        let prev_row = self.rows.get(&surrogate.0).map_or(0, |row| row.bytes);
         let next_sum = self
             .row_bytes_sum
             .checked_sub(prev_row)
-            .and_then(|s| s.checked_add(new_row))
+            .and_then(|s| s.checked_add(new_row.bytes))
             .ok_or_else(|| overflow(key))?;
-        let next_slots = if new_row > 0 {
+        let next_slots = if new_row.bytes > 0 {
             self.dense_slots.max(surrogate.0 as usize + 1)
         } else if surrogate.0 as usize + 1 == self.dense_slots {
-            max_surrogate_slot_after_removal(&self.row_estimated_bytes, surrogate.0)
+            max_surrogate_slot_after_removal(&self.rows, surrogate.0)
         } else {
             self.dense_slots
         };
@@ -454,7 +440,7 @@ impl RetainedIndex {
         self.reconcile_live_token(governor, key, next_live)?;
         self.dense_slots = next_slots;
         self.row_bytes_sum = next_sum;
-        self.row_estimated_bytes.insert(surrogate.0, new_row);
+        self.rows.insert(surrogate.0, new_row);
         Ok(())
     }
 
@@ -464,14 +450,14 @@ impl RetainedIndex {
         index: &LiteFtsIndex,
     ) -> Result<Self, LiteError> {
         let base_token = reserve_base_bytes(Arc::clone(&governor), key)?;
-        let row_estimated_bytes = memtable_row_bytes(key, index)?;
-        let row_bytes_sum = row_estimated_bytes
+        let rows = memtable_rows(key, index)?;
+        let row_bytes_sum = rows
             .values()
-            .try_fold(0usize, |sum, &bytes| sum.checked_add(bytes))
+            .try_fold(0usize, |sum, row| sum.checked_add(row.bytes))
             .ok_or_else(|| overflow(key))?;
         // Dense slots run to this index's highest surrogate, as `reserve_write`
         // grows them, not to the store-wide surrogate counter.
-        let dense_slots = row_estimated_bytes
+        let dense_slots = rows
             .keys()
             .max()
             .map_or(0, |surrogate| *surrogate as usize + 1);
@@ -485,7 +471,7 @@ impl RetainedIndex {
             base: Some(base_token),
             live_token,
             dense_slots,
-            row_estimated_bytes,
+            rows,
             row_bytes_sum,
             kept_history: BTreeMap::new(),
             transient: BTreeMap::new(),

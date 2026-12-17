@@ -31,7 +31,7 @@ use crate::storage::source_commit::AnyPublication;
 use super::block::{BlockState, StagedColumnar};
 use super::kv::{StagedKv, prepare_kv_commit};
 use super::overlays::{OverlayParts, join_overlays};
-use super::truncate::commit::Retired;
+use super::truncate::commit::{PreparedClears, Retired, TextClearMark};
 use super::vector::StagedVectors;
 
 /// Publish everything `staged` holds in one storage batch under one receipt.
@@ -71,9 +71,12 @@ pub(super) async fn publish<S: StorageEngine>(
     let Some(mut history) = history else {
         return Ok(());
     };
-    // The sparse clear of each truncated collection prepares before the
-    // derived changes, so the block's later rows keep no earlier entry.
-    let sparse_clear = super::truncate::commit::prepare_sparse_clear(engine, &truncates).await?;
+    // The clears of each truncated collection prepare before the derived
+    // changes, so the block's later rows keep no earlier entry and no text.
+    let clears = PreparedClears {
+        sparse: super::truncate::commit::prepare_sparse_clear(engine, &truncates).await?,
+        text: TextClearMark::new(&engine.fts_state, &truncates),
+    };
     // A document write staged after a public sparse write of the same
     // document drops it, before the candidates leave for the batch.
     let sparse = super::sparse::later_than_documents(
@@ -101,7 +104,7 @@ pub(super) async fn publish<S: StorageEngine>(
     let overlays = OverlayParts {
         ordinal,
         truncates: &truncates,
-        sparse_clear,
+        clears,
         graph,
         spatial,
     };
