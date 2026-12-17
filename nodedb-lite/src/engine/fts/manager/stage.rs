@@ -17,7 +17,7 @@ use super::prepared::{PreparedCollectionMutation, StagedSurrogates, StepChange, 
 use super::registry::{
     FtsCollectionManager, fts_err, index_key, key_of_collection, resident_index,
 };
-use super::retained::{LeaseGrowth, history_bytes_in, history_bytes_of};
+use super::retained::{LeaseGrowth, RowText, estimate_row, history_bytes_in};
 use super::stamp::TextStamp;
 use crate::engine::fts::catalog::SearchDeclaration;
 use crate::engine::fts::{FtsIndexKey, LiteFtsIndex};
@@ -38,8 +38,8 @@ pub(super) struct Stage<'m> {
     created: HashMap<FtsIndexKey, LiteFtsIndex>,
     growth: HashMap<FtsIndexKey, LeaseGrowth>,
     steps: Vec<TextStep>,
-    /// History bytes of the text a staged step leaves for `(key, surrogate)`. Zero: none.
-    held: HashMap<(FtsIndexKey, u32), usize>,
+    /// The text a staged step leaves for `(key, surrogate)`. `None`: no text.
+    held: HashMap<(FtsIndexKey, u32), Option<RowText>>,
 }
 
 impl<'m> Stage<'m> {
@@ -128,11 +128,13 @@ impl<'m> Stage<'m> {
 
     /// Stage a live version of `surrogate` at `stamp`: its text replaces the
     /// document's text in every index, and the replaced text ends at the stamp.
+    /// `keeps_geohash` leaves the `_geohash` text to a later step of the row.
     pub(super) fn index_version(
         &mut self,
         surrogate: Surrogate,
         fields: &HashMap<String, Value>,
         stamp: TextStamp,
+        keeps_geohash: bool,
     ) -> Result<(), LiteError> {
         let texts = super::fields::selected_texts(fields, self.declaration);
         let whole = super::fields::joined_text(&texts);
@@ -147,6 +149,9 @@ impl<'m> Stage<'m> {
                 written.insert(index_key(&self.collection, field));
             }
         }
+        if keeps_geohash {
+            written.insert(self.system.clone());
+        }
         self.retract_except(surrogate, &written, stamp)
     }
 
@@ -160,7 +165,8 @@ impl<'m> Stage<'m> {
     }
 
     /// Stage `text` as the text of `surrogate` in the `field` index at `stamp`.
-    /// Empty text ends the document's text there.
+    /// Empty text ends the document's text there. Text the index already holds
+    /// stages nothing, so its live version keeps its start.
     pub(super) fn index_text(
         &mut self,
         field: &str,
@@ -181,6 +187,10 @@ impl<'m> Stage<'m> {
         if tokens.is_empty() {
             return self.retract(key, surrogate, stamp);
         }
+        let text = estimate_row(&key, &tokens)?;
+        if self.holds_text(&key, surrogate, text, tokens.len())? {
+            return Ok(());
+        }
         let history = self.held_history(&key, surrogate)?;
         let manager = self.manager;
         let governor = Arc::clone(&manager.governor);
@@ -196,8 +206,7 @@ impl<'m> Stage<'m> {
             &tokens,
         )?;
         growth.reserve_ended(governor, &key, surrogate, history, stamp)?;
-        self.held
-            .insert((key.clone(), surrogate.0), history_bytes_of(&key, &tokens));
+        self.held.insert((key.clone(), surrogate.0), Some(text));
         self.steps.push(TextStep {
             key,
             surrogate,
@@ -255,7 +264,7 @@ impl<'m> Stage<'m> {
                 stamp,
             )?;
         }
-        self.held.insert((key.clone(), surrogate.0), 0);
+        self.held.insert((key.clone(), surrogate.0), None);
         self.steps.push(TextStep {
             key,
             surrogate,
@@ -277,7 +286,7 @@ impl<'m> Stage<'m> {
                 .entry(key.clone())
                 .or_insert_with(|| LeaseGrowth::over(manager.retained.get(&key)))
                 .reserve_retract(surrogate);
-            self.held.insert((key.clone(), surrogate.0), 0);
+            self.held.insert((key.clone(), surrogate.0), None);
             self.steps.push(TextStep {
                 key,
                 surrogate,
@@ -330,8 +339,8 @@ impl<'m> Stage<'m> {
 
     /// Whether `key` holds text of `surrogate` once the steps staged so far apply.
     fn holds(&self, key: &FtsIndexKey, surrogate: Surrogate) -> Result<bool, LiteError> {
-        if let Some(history) = self.held.get(&(key.clone(), surrogate.0)) {
-            return Ok(*history != 0);
+        if let Some(text) = self.held.get(&(key.clone(), surrogate.0)) {
+            return Ok(text.is_some());
         }
         match self.manager.indices.get(key) {
             Some(index) => Ok(index
@@ -343,14 +352,35 @@ impl<'m> Stage<'m> {
         }
     }
 
+    /// Whether `key` holds `text`, a text of `length` tokens, for `surrogate` once
+    /// the steps staged so far apply.
+    fn holds_text(
+        &self,
+        key: &FtsIndexKey,
+        surrogate: Surrogate,
+        text: RowText,
+        length: usize,
+    ) -> Result<bool, LiteError> {
+        if let Some(held) = self.held.get(&(key.clone(), surrogate.0)) {
+            return Ok(*held == Some(text));
+        }
+        self.manager.holds_text(key, surrogate, text, length)
+    }
+
     /// History bytes the text of `surrogate` in `key` adds when a staged step ends it.
     fn held_history(&self, key: &FtsIndexKey, surrogate: Surrogate) -> Result<usize, LiteError> {
-        if let Some(history) = self.held.get(&(key.clone(), surrogate.0)) {
-            return Ok(*history);
+        if let Some(text) = self.held.get(&(key.clone(), surrogate.0)) {
+            return Ok(text.map_or(0, RowText::history_bytes));
         }
-        Ok(match self.manager.indices.get(key) {
-            Some(index) if self.holds(key, surrogate)? => history_bytes_in(key, index, surrogate),
-            _ => 0,
-        })
+        let Some(index) = self.manager.indices.get(key) else {
+            return Ok(0);
+        };
+        if !self.holds(key, surrogate)? {
+            return Ok(0);
+        }
+        let lease = self.manager.retained.get(key);
+        Ok(lease
+            .and_then(|lease| lease.history_bytes(surrogate))
+            .unwrap_or_else(|| history_bytes_in(key, index, surrogate)))
     }
 }

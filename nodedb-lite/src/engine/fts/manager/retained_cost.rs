@@ -8,9 +8,15 @@ use std::sync::Arc;
 use nodedb_mem::{EngineId, MemoryGovernor, ReservationToken, ScopedMemory};
 use nodedb_types::{DatabaseId, Surrogate, TenantId};
 
+use super::row::{RowText, term_positions};
 use crate::engine::fts::{FtsIndexKey, LiteFtsIndex};
 use crate::error::LiteError;
 
+/// Bytes of one row beside its postings, its entry in the row map of the lease included.
+///
+/// An entry with its 16-byte text fingerprint takes 33 bytes, and the map keeps
+/// at least 7/16 of its slots full, so a row takes at most 76 bytes there. The
+/// memtable charges its own postings as well, so [`posting_cost`] covers the rest.
 pub(in crate::engine::fts::manager) const ROW_METADATA_BYTES: usize = 64;
 pub(in crate::engine::fts::manager) const DENSE_SLOT_BYTES: usize = 8;
 const BASE_OVERHEAD_BYTES: usize = 1024;
@@ -67,22 +73,20 @@ fn finalize_row_bytes(postings_bytes: usize) -> Option<usize> {
     }
 }
 
-pub(super) fn estimate_row(key: &FtsIndexKey, tokens: &[String]) -> Result<usize, LiteError> {
-    if tokens.is_empty() {
-        return Ok(0);
+/// The row `tokens` leaves in index `key`. No tokens leave the default row.
+pub(in crate::engine::fts::manager) fn estimate_row(
+    key: &FtsIndexKey,
+    tokens: &[String],
+) -> Result<RowText, LiteError> {
+    let mut row = RowText::default();
+    for (term, positions) in term_positions(tokens) {
+        row.bytes = accumulate_posting(row.bytes, term.len(), positions.len())
+            .ok_or_else(|| overflow(key))?;
+        row.fingerprint
+            .add(term, positions.len() as u32, &positions);
     }
-    let mut freqs: HashMap<&str, usize> = HashMap::with_capacity(tokens.len());
-    for token in tokens {
-        let count = freqs.entry(token.as_str()).or_default();
-        *count = count.saturating_add(1);
-    }
-    freqs
-        .into_iter()
-        .try_fold(0usize, |sum, (term, freq)| {
-            accumulate_posting(sum, term.len(), freq)
-        })
-        .and_then(finalize_row_bytes)
-        .ok_or_else(|| overflow(key))
+    row.bytes = finalize_row_bytes(row.bytes).ok_or_else(|| overflow(key))?;
+    Ok(row)
 }
 
 pub(super) fn live_footprint(
@@ -96,7 +100,7 @@ pub(super) fn live_footprint(
         .ok_or_else(|| overflow(key))
 }
 
-fn with_ended_row(bytes: usize) -> usize {
+pub(super) fn with_ended_row(bytes: usize) -> usize {
     if bytes == 0 {
         0
     } else {
@@ -104,17 +108,17 @@ fn with_ended_row(bytes: usize) -> usize {
     }
 }
 
-/// Collect per-surrogate row byte estimates across all postings of `key`.
-fn scope_row_bytes(
+/// Collect the row of every surrogate across all postings of `key`.
+fn scope_rows(
     key: &FtsIndexKey,
     index: &LiteFtsIndex,
     filter: Option<Surrogate>,
     saturating: bool,
-) -> Result<HashMap<u32, usize>, LiteError> {
+) -> Result<HashMap<u32, RowText>, LiteError> {
     index
         .memtable()
         .with_scope_postings(0, 0, key.scope(), |postings| {
-            let mut by_surrogate: HashMap<u32, usize> = HashMap::new();
+            let mut by_surrogate: HashMap<u32, RowText> = HashMap::new();
             for (term, list) in postings {
                 for posting in list {
                     if filter.is_some_and(|want| posting.doc_id != want) {
@@ -124,17 +128,19 @@ fn scope_row_bytes(
                     if freq == 0 {
                         continue;
                     }
-                    let current = by_surrogate.entry(posting.doc_id.0).or_default();
-                    *current = match accumulate_posting(*current, term.len(), freq) {
+                    let row = by_surrogate.entry(posting.doc_id.0).or_default();
+                    row.fingerprint
+                        .add(term, posting.term_freq, &posting.positions);
+                    row.bytes = match accumulate_posting(row.bytes, term.len(), freq) {
                         Some(next) => next,
                         None if saturating => usize::MAX,
                         None => return Err(overflow(key)),
                     };
                 }
             }
-            for bytes in by_surrogate.values_mut() {
-                *bytes = match finalize_row_bytes(*bytes) {
-                    Some(row) => row,
+            for row in by_surrogate.values_mut() {
+                row.bytes = match finalize_row_bytes(row.bytes) {
+                    Some(bytes) => bytes,
                     None if saturating => usize::MAX,
                     None => return Err(overflow(key)),
                 };
@@ -144,12 +150,12 @@ fn scope_row_bytes(
         .unwrap_or_else(|| Ok(HashMap::new()))
 }
 
-/// Live posting + row metadata byte estimates for every held document in `key`.
-pub(super) fn memtable_row_bytes(
+/// The row of every document `index` holds under `key`.
+pub(super) fn memtable_rows(
     key: &FtsIndexKey,
     index: &LiteFtsIndex,
-) -> Result<HashMap<u32, usize>, LiteError> {
-    scope_row_bytes(key, index, None, false)
+) -> Result<HashMap<u32, RowText>, LiteError> {
+    scope_rows(key, index, None, false)
 }
 
 /// Bytes the text `surrogate` holds in index `key` add to its history when they end.
@@ -158,8 +164,8 @@ pub(in crate::engine::fts::manager) fn history_bytes_in(
     index: &LiteFtsIndex,
     surrogate: Surrogate,
 ) -> usize {
-    let rows = scope_row_bytes(key, index, Some(surrogate), true).unwrap_or_default();
-    with_ended_row(rows.get(&surrogate.0).copied().unwrap_or(0))
+    let rows = scope_rows(key, index, Some(surrogate), true).unwrap_or_default();
+    rows.get(&surrogate.0).map_or(0, |row| row.history_bytes())
 }
 
 /// [`history_bytes_in`] for every document `index` holds under `key`, from
@@ -168,20 +174,11 @@ pub(in crate::engine::fts::manager) fn history_bytes_by_surrogate(
     key: &FtsIndexKey,
     index: &LiteFtsIndex,
 ) -> HashMap<u32, usize> {
-    let mut rows = scope_row_bytes(key, index, None, true).unwrap_or_default();
-    for bytes in rows.values_mut() {
-        *bytes = with_ended_row(*bytes);
-    }
-    rows
-}
-
-/// [`history_bytes_in`] for text a statement staged as `tokens`.
-pub(in crate::engine::fts::manager) fn history_bytes_of(
-    key: &FtsIndexKey,
-    tokens: &[String],
-) -> usize {
-    let row = estimate_row(key, tokens).unwrap_or(usize::MAX);
-    with_ended_row(row)
+    scope_rows(key, index, None, true)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(surrogate, row)| (surrogate, row.history_bytes()))
+        .collect()
 }
 
 pub(in crate::engine::fts::manager) fn reserve_history_bytes(
@@ -217,7 +214,10 @@ pub(super) fn reserve_write_bytes(
     })
 }
 
-pub(super) fn max_surrogate_slot_after_removal(rows: &HashMap<u32, usize>, removed: u32) -> usize {
+pub(super) fn max_surrogate_slot_after_removal(
+    rows: &HashMap<u32, RowText>,
+    removed: u32,
+) -> usize {
     rows.keys()
         .copied()
         .filter(|&id| id != removed)
@@ -227,17 +227,17 @@ pub(super) fn max_surrogate_slot_after_removal(rows: &HashMap<u32, usize>, remov
 
 pub(super) fn projected_live_bytes(
     base_sum: usize,
-    base_rows: Option<&HashMap<u32, usize>>,
+    base_rows: Option<&HashMap<u32, RowText>>,
     dense_slots: usize,
-    staged_rows: &HashMap<u32, Option<usize>>,
+    staged_rows: &HashMap<u32, Option<RowText>>,
     pending: Option<(u32, usize)>,
     key: &FtsIndexKey,
 ) -> Result<usize, LiteError> {
     let mut sum = base_sum;
     let mut apply = |surrogate: u32, next: usize| -> Result<(), LiteError> {
         let base = base_rows
-            .and_then(|rows| rows.get(&surrogate).copied())
-            .unwrap_or(0);
+            .and_then(|rows| rows.get(&surrogate))
+            .map_or(0, |row| row.bytes);
         sum = sum
             .checked_sub(base)
             .and_then(|s| s.checked_add(next))
@@ -248,7 +248,7 @@ pub(super) fn projected_live_bytes(
         if pending.is_some_and(|(id, _)| id == surrogate) {
             continue;
         }
-        apply(surrogate, next.unwrap_or(0))?;
+        apply(surrogate, next.map_or(0, |row| row.bytes))?;
     }
     if let Some((surrogate, next)) = pending {
         apply(surrogate, next)?;

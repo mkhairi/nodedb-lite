@@ -174,6 +174,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     self.fts_state.checkpoint_trusted() && !manager.has_degraded_collections();
                 let committed = manager.commit_selective_flush(fts_epoch, false);
                 committed_all &= committed;
+                // A flush that cannot complete the mark drops the request.
+                // Each later write asks again.
+                if committed && !can_complete {
+                    manager.set_needs_complete(false);
+                }
                 (committed && can_complete && fts_needs_complete)
                     .then(|| manager.declaration_revisions())
             };

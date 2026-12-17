@@ -241,7 +241,8 @@ impl CollectionReplacement {
     }
 
     /// Replace the text of `surrogate` in the `field` index with `text`, at
-    /// system-time ordinal `ordinal`. Empty text removes the document.
+    /// system-time ordinal `ordinal`. Empty text removes the document. Text the
+    /// candidate already holds changes nothing.
     pub(super) fn index_text(
         &mut self,
         field: &str,
@@ -288,13 +289,15 @@ impl CollectionReplacement {
         if tokens.is_empty() {
             return retract_only(self);
         }
+        let row = super::retained::estimate_row(&key, &tokens)?;
+        let (Some(index), Some(lease)) = (self.indices.get(&key), self.retained.get(&key)) else {
+            let detail = format!("candidate index or lease '{key}' is absent");
+            return Err(fts_err(&self.collection, detail));
+        };
+        if lease.holds_text(&key, index, surrogate, row, tokens.len())? {
+            return Ok(());
+        }
         let prev_history = if ordinal != UNVERSIONED {
-            let index = self.indices.get(&key).ok_or_else(|| {
-                fts_err(
-                    &self.collection,
-                    format!("candidate index '{key}' is absent"),
-                )
-            })?;
             let bytes = super::retained::history_bytes_in(&key, index, surrogate);
             super::retained::reserve_history_bytes(Arc::clone(&self.governor), &key, bytes)?
         } else {
@@ -307,11 +310,8 @@ impl CollectionReplacement {
             )
         })?;
         retained.reserve_write(Arc::clone(&self.governor), &key, surrogate, &tokens)?;
-        retained.record_ended_token(
-            surrogate,
-            super::stamp::TextStamp::kept(ordinal),
-            prev_history,
-        );
+        let stamp = super::stamp::TextStamp::kept(ordinal);
+        retained.record_ended_token(surrogate, stamp, prev_history);
         let index = self.indices.get_mut(&key).ok_or_else(|| {
             fts_err(
                 &self.collection,

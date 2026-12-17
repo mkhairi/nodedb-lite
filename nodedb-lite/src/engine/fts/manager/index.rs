@@ -12,6 +12,7 @@ use nodedb_types::Surrogate;
 use nodedb_types::value::Value;
 
 use super::registry::{FtsCollectionManager, fts_err, index_key};
+use super::retained::{RowText, estimate_row};
 use super::stamp::TextStamp;
 use crate::error::LiteError;
 
@@ -249,8 +250,8 @@ impl FtsCollectionManager {
     // ── Shared primitives ─────────────────────────────────────────────────────
 
     /// Replace `doc_id`'s entry in the index under `key` with `text`,
-    /// creating the index on first use. Empty text removes the entry. The
-    /// write runs at `stamp`.
+    /// creating the index on first use. Empty text removes the entry. Text the
+    /// index already holds changes nothing. The write runs at `stamp`.
     fn index_text(
         &mut self,
         collection: &str,
@@ -285,6 +286,10 @@ impl FtsCollectionManager {
         if tokens.is_empty() {
             return self.retract(collection, key, doc_id, stamp).map(|_| ());
         }
+        let row = estimate_row(key, &tokens)?;
+        if self.holds_text(key, surrogate, row, tokens.len())? {
+            return Ok(());
+        }
         let prev_history = {
             let idx = self.indices.get(key).ok_or_else(|| {
                 fts_err(collection, format!("index '{key}' vanished before write"))
@@ -315,6 +320,29 @@ impl FtsCollectionManager {
         super::versioned::index_at(collection, idx, key, surrogate, &tokens, stamp.ordinal)?;
         self.mark_index_dirty(key.clone(), is_new);
         Ok(())
+    }
+
+    /// Whether the live index `key` holds `text`, a text of `length` tokens, for
+    /// `surrogate`.
+    ///
+    /// The lease of a stale collection can be ahead of its postings, and the
+    /// open commit empties the index of a collection it clears first. Neither
+    /// is taken to hold any text.
+    pub(super) fn holds_text(
+        &self,
+        key: &FtsIndexKey,
+        surrogate: Surrogate,
+        text: RowText,
+        length: usize,
+    ) -> Result<bool, LiteError> {
+        let collection = key.collection();
+        if self.stale.contains(collection) || self.is_clearing(collection) {
+            return Ok(false);
+        }
+        match (self.indices.get(key), self.retained.get(key)) {
+            (Some(index), Some(lease)) => lease.holds_text(key, index, surrogate, text, length),
+            _ => Ok(false),
+        }
     }
 
     /// Remove `doc_id` from the index under `key`, if the index holds it,

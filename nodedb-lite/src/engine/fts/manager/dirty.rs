@@ -18,6 +18,12 @@ impl FtsCollectionManager {
             || self.needs_complete
     }
 
+    /// Set whether the next flush marks the stored checkpoint complete, also
+    /// when it writes no text.
+    pub(crate) fn set_needs_complete(&mut self, needs: bool) {
+        self.needs_complete = needs;
+    }
+
     pub(in crate::engine::fts) fn mark_index_dirty(&mut self, key: FtsIndexKey, is_new: bool) {
         self.removed_indexes.remove(&key);
         self.dirty_indexes.insert(key);

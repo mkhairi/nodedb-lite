@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 
-use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::engine::spatial::prepared::{PreparedSpatialMutation, SpatialStep};
 use crate::error::LiteError;
 use crate::query::document_ops::source_commit::OwnedSourceCommit;
@@ -15,6 +14,7 @@ use crate::storage::source_commit::AnyPublication;
 
 use super::commit::Assembly;
 use super::graph::{GraphCommit, StagedGraph};
+use super::truncate::commit::PreparedClears;
 use super::truncate::marker::{Overlays, TruncateMarker};
 
 /// The block's truncates and overlay writes.
@@ -22,8 +22,8 @@ pub(super) struct OverlayParts<'a> {
     /// The ordinal of the block's history write.
     pub(super) ordinal: i64,
     pub(super) truncates: &'a BTreeMap<String, TruncateMarker>,
-    /// The sparse clear of each truncated collection.
-    pub(super) sparse_clear: Option<PreparedSparseClear>,
+    /// The clears of each truncated collection.
+    pub(super) clears: PreparedClears,
     pub(super) graph: StagedGraph,
     pub(super) spatial: Vec<SpatialStep>,
 }
@@ -39,7 +39,7 @@ pub(super) async fn join_overlays<S: StorageEngine>(
     let OverlayParts {
         ordinal,
         truncates,
-        sparse_clear,
+        clears,
         graph,
         spatial,
     } = overlays;
@@ -47,14 +47,9 @@ pub(super) async fn join_overlays<S: StorageEngine>(
     if !truncates.is_empty() {
         // A truncate stores no text history, so its ended text lives until the purge.
         let stamp = crate::engine::fts::manager::TextStamp::transient(ordinal);
-        removed = super::truncate::commit::prepare(
-            engine,
-            &mut block.merged,
-            truncates,
-            stamp,
-            sparse_clear,
-        )
-        .await?;
+        removed =
+            super::truncate::commit::prepare(engine, &mut block.merged, truncates, stamp, clears)
+                .await?;
         block.changed = true;
     }
     if !graph.is_empty() {

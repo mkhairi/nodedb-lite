@@ -14,6 +14,10 @@
 mod columnar_text;
 pub(super) mod graph;
 pub(super) mod graph_edge_migration;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod rebuilt_text_tests;
 mod sparse;
 mod spatial;
 pub(super) mod text;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod unchanged_text_tests;

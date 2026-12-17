@@ -29,6 +29,8 @@ mod stage;
 #[cfg(test)]
 mod stage_tests;
 mod stamp;
+#[cfg(test)]
+mod unchanged_tests;
 mod versioned;
 
 pub(crate) use block::{BlockDocuments, BlockSearch};

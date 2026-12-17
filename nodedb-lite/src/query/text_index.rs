@@ -262,10 +262,13 @@ fn expose_text_stage(
             });
         }
         (None, Some(TextPreparation::Publish(prepared))) => {
-            let published = fts
-                .manager
-                .lock_or_recover()
-                .finish_collection_documents(prepared);
+            let published = {
+                let mut manager = fts.manager.lock_or_recover();
+                // An earlier statement can have left the stored mark incomplete. A write
+                // that keeps its text dirties no index, so it asks for the mark itself.
+                manager.set_needs_complete(true);
+                manager.finish_collection_documents(prepared)
+            };
             // The committed rows stay the truth. The collection refuses text reads,
             // and the checkpoint stays incomplete, so the next open rebuilds it.
             if let Err(error) = published {
@@ -458,7 +461,12 @@ async fn prepare_collection_publication<S: StorageEngine>(
         } else {
             None
         };
-    writes.push(crate::engine::fts::checkpoint::checkpoint_incomplete_op()?);
+    if text
+        .as_ref()
+        .is_some_and(|(text, _)| text.changes_checkpoint())
+    {
+        writes.push(crate::engine::fts::checkpoint::checkpoint_incomplete_op()?);
+    }
     Ok(PreparedDerivedPublication {
         fts: std::sync::Arc::clone(&engine.fts_state),
         indexes: std::sync::Arc::clone(&engine.indexes),
