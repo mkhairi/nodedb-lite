@@ -174,6 +174,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .map_err(NodeDbError::storage)
     }
 
+    /// Every durable vector row of `collection`'s default index as
+    /// `(doc_id, vector)`, sorted by doc id.
+    ///
+    /// The same rows a rebuild restores the index from, decoded with the exact
+    /// bits they were stored with. Meant for copying a store to another
+    /// backend; it reads the whole collection. A row that does not decode
+    /// fails the call instead of being left out.
+    pub async fn vector_rows(&self, collection: &str) -> NodeDbResult<Vec<(String, Vec<f32>)>> {
+        let key = crate::engine::vector::VectorIndexKey::new(collection, "");
+        crate::engine::vector::durable::load_collection(&*self.storage, &key)
+            .await
+            .map_err(NodeDbError::storage)
+    }
+
     /// Insert a single embedding into the collection's default HNSW index and
     /// merge its metadata (including the embedding dimension) into the CRDT
     /// row with the same id. Other row fields are kept. Re-inserting an id
